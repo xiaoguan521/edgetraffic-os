@@ -149,3 +149,17 @@ func TestRenderWithSnippets(t *testing.T) {
 		t.Fatal("render must reject a bad snippet name")
 	}
 }
+
+func TestSnippetStillRejectsRawLuaBlocks(t *testing.T) {
+	out, issues, err := ValidateSnippet(ScopeLocation, `access_by_lua_block {
+    if ngx.req.get_headers()["X-Test"] == "1" then
+        ngx.exit(403)
+    end
+}`, snipCtx)
+	if err != nil {
+		t.Fatalf("unexpected parse err: %v", err)
+	}
+	if out != "" || len(issues) == 0 {
+		t.Fatalf("expected lua block to be rejected in managed snippet, got out=%q issues=%+v", out, issues)
+	}
+}

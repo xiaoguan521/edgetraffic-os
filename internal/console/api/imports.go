@@ -26,14 +26,27 @@ import (
 // 配置导入（规格书 12.4）：上传 → 生成报告（落库，可下载）→ 确认后应用为草稿。
 // 证书与私钥只在内存中保留 30 分钟等待确认，不写入报告、日志或响应；应用时进入证书库（加密存储）。
 
-const importCertTTL = 30 * time.Minute
+const (
+	importCertTTL    = 30 * time.Minute
+	importArchiveTTL = 2 * time.Hour
+)
 
 type pendingCerts struct {
 	certs   map[string]importer.CertMaterial
 	expires time.Time
 }
 
-var importCerts sync.Map // import id -> *pendingCerts
+type pendingArchive struct {
+	data      []byte
+	sealed    string
+	encrypted bool
+	expires   time.Time
+}
+
+var (
+	importCerts    sync.Map // import id -> *pendingCerts
+	importArchives sync.Map // import id -> *pendingArchive
+)
 
 func takeCerts(id uint) map[string]importer.CertMaterial {
 	v, ok := importCerts.LoadAndDelete(id)
@@ -48,12 +61,75 @@ func takeCerts(id uint) map[string]importer.CertMaterial {
 }
 
 func sweepCerts() {
+	now := time.Now()
 	importCerts.Range(func(k, v any) bool {
-		if time.Now().After(v.(*pendingCerts).expires) {
+		if now.After(v.(*pendingCerts).expires) {
 			importCerts.Delete(k)
 		}
 		return true
 	})
+	importArchives.Range(func(k, v any) bool {
+		if now.After(v.(*pendingArchive).expires) {
+			importArchives.Delete(k)
+		}
+		return true
+	})
+}
+
+func (s *Server) storeImportArchive(id uint, raw []byte) {
+	if len(raw) == 0 || len(raw) > maxImportUpload {
+		return
+	}
+	entry := &pendingArchive{expires: time.Now().Add(importArchiveTTL)}
+	if s.Deploy != nil && s.Deploy.Box != nil {
+		if enc, err := s.Deploy.Box.Seal(string(raw)); err == nil {
+			entry.sealed = enc
+			entry.encrypted = true
+			importArchives.Store(id, entry)
+			return
+		}
+	}
+	cp := make([]byte, len(raw))
+	copy(cp, raw)
+	entry.data = cp
+	importArchives.Store(id, entry)
+}
+
+func (s *Server) hasImportArchive(id uint) bool {
+	v, ok := importArchives.Load(id)
+	if !ok {
+		return false
+	}
+	if time.Now().After(v.(*pendingArchive).expires) {
+		importArchives.Delete(id)
+		return false
+	}
+	return true
+}
+
+func (s *Server) loadImportArchive(id uint) ([]byte, bool) {
+	v, ok := importArchives.Load(id)
+	if !ok {
+		return nil, false
+	}
+	p := v.(*pendingArchive)
+	if time.Now().After(p.expires) {
+		importArchives.Delete(id)
+		return nil, false
+	}
+	if p.encrypted {
+		if s.Deploy == nil || s.Deploy.Box == nil {
+			return nil, false
+		}
+		raw, err := s.Deploy.Box.Open(p.sealed)
+		if err != nil {
+			return nil, false
+		}
+		return []byte(raw), true
+	}
+	cp := make([]byte, len(p.data))
+	copy(cp, p.data)
+	return cp, true
 }
 
 const maxImportUpload = 20 << 20
@@ -146,9 +222,12 @@ func (s *Server) createImport(c *gin.Context) {
 	if len(rep.Certificates) > 0 {
 		importCerts.Store(row.ID, &pendingCerts{certs: rep.Certificates, expires: time.Now().Add(importCertTTL)})
 	}
+	if source == "archive" {
+		s.storeImportArchive(row.ID, data)
+	}
 	s.audit(c, "config.import_analyze", "config_import", fmt.Sprint(row.ID), map[string]any{"group": gid, "file": fileName, "source": source,
 		"report_sha256": row.ReportSHA256, "summary": rep.Summary})
-	c.JSON(http.StatusOK, gin.H{"import": row, "report": rep})
+	c.JSON(http.StatusOK, gin.H{"import": row, "report": rep, "archive_available": s.hasImportArchive(row.ID)})
 }
 
 func (s *Server) listImports(c *gin.Context) {
@@ -197,7 +276,75 @@ func (s *Server) getImport(c *gin.Context) {
 		_ = json.Unmarshal([]byte(row.Result), &result)
 	}
 	_, certsPending := importCerts.Load(row.ID)
-	c.JSON(http.StatusOK, gin.H{"import": row, "report": rep, "result": result, "certs_pending": certsPending})
+	c.JSON(http.StatusOK, gin.H{"import": row, "report": rep, "result": result, "certs_pending": certsPending, "archive_available": s.hasImportArchive(row.ID)})
+}
+
+// promoteImportToLegacy 直接把导入记录暂存的原始 tar.gz 归档提交为原生兼容配置包审批申请，
+// 省去管理员手工在节点运行 export-config 再二次上传的步骤；所有兼容包安全边界（仅管理员、Lua 授权、双人审批、root-master 显式声明）不变。
+func (s *Server) promoteImportToLegacy(c *gin.Context) {
+	row, _, ok := s.loadImport(c)
+	if !ok {
+		return
+	}
+	archive, exists := s.loadImportArchive(row.ID)
+	if !exists {
+		fail(c, http.StatusGone, "ARCHIVE_EXPIRED", "该导入记录的原始 tar.gz 配置归档已过期或不可用，请在节点执行 push-config 或重新上传 tar.gz 配置包")
+		return
+	}
+	var body struct {
+		Note            string `json:"note"`
+		SwitchToLegacy  bool   `json:"switch_to_legacy"`
+		AllowRootMaster bool   `json:"allow_root_master"`
+	}
+	if c.Request.ContentLength > 0 {
+		if err := c.ShouldBindJSON(&body); err != nil {
+			fail(c, http.StatusBadRequest, "BAD_REQUEST", "请求参数无效")
+			return
+		}
+	}
+	note := strings.TrimSpace(body.Note)
+	if note == "" {
+		note = fmt.Sprintf("从配置导入 #%d（%s）一键转为兼容配置包", row.ID, row.FileName)
+	}
+	if len(note) > 500 {
+		fail(c, http.StatusBadRequest, "BAD_REQUEST", "发布说明过长")
+		return
+	}
+	user := c.GetString("user")
+	ip := c.ClientIP()
+	mode, err := s.Deploy.ManagementMode(row.GroupID)
+	if err != nil {
+		failErr(c, err)
+		return
+	}
+	if mode != deploy.ManagementModeLegacy {
+		if !body.SwitchToLegacy {
+			fail(c, http.StatusConflict, "LEGACY_MODE_REQUIRED", "当前节点组不是“兼容配置（legacy）”模式，请先切换模式或在提交时勾选自动切换")
+			return
+		}
+		g, gerr := store.First[store.NodeGroup](s.Store, row.GroupID)
+		if gerr != nil {
+			failErr(c, gerr)
+			return
+		}
+		if mode != deploy.ManagementModeObserve && g.CurrentRevisionID != "" {
+			fail(c, http.StatusConflict, "LEGACY_MODE_REQUIRED", "节点组已在托管模式下发布过配置，请先在“节点”页确认并手动切换为兼容配置模式")
+			return
+		}
+		if err := s.Deploy.SetManagementMode(row.GroupID, deploy.ManagementModeLegacy, user, ip); err != nil {
+			failErr(c, err)
+			return
+		}
+	}
+	req, err := s.Deploy.RequestLegacy(row.GroupID, note, archive, nil, deploy.LegacyOptions{AllowRootMaster: body.AllowRootMaster}, user, ip)
+	if err != nil {
+		failErr(c, err)
+		return
+	}
+	s.audit(c, "config.import_to_legacy", "config_import", fmt.Sprint(row.ID), map[string]any{
+		"group": row.GroupID, "request_id": req.ID, "switched_mode": mode != deploy.ManagementModeLegacy,
+	})
+	c.JSON(http.StatusOK, req)
 }
 
 // downloadImport 下载报告（JSON），留存审计。

@@ -176,28 +176,61 @@ server {
 		t.Fatalf("expected AutoApplied=false when group already has draft sites, got %+v", resp2)
 	}
 
-	// 3. 含原生 Lua 的配置：标记 RequiresLegacy 且不自动落托管草稿
+	// 3. 含原生 Lua 的配置：
+	// - observe 模式绝不覆盖现网，仍自动落为草稿（有问题站点保持停用），同时标记 RequiresLegacy 且暂存归档供一键转兼容配置包；
+	// - managed 空组则不自动落托管草稿。
 	st.DB.Where("group_id = ?", 1).Delete(&store.Site{})
 	st.DB.Where("group_id = ?", 1).Delete(&store.Upstream{})
 	luaArchive := makeTarGz(t, map[string]string{
 		brand.ConfName(): "http {\n  include conf.d/*.conf;\n}\n",
 		"lua/app.lua":    "ngx.say('hi')\n",
 		"conf.d/lua.conf": `
+upstream lua_api {
+  server 10.1.2.9:8080;
+}
 server {
   listen 80;
   server_name lua.example.com;
+  location = /health {
+    return 200 "ok";
+  }
   location / {
     content_by_lua_file lua/app.lua;
   }
 }
 `,
 	})
-	respLua, err := ag.PushConfigSnapshot(context.Background(), luaArchive)
+	respLuaObs, err := ag.PushConfigSnapshot(context.Background(), luaArchive)
 	if err != nil {
-		t.Fatalf("lua PushConfigSnapshot failed: %v", err)
+		t.Fatalf("lua PushConfigSnapshot (observe) failed: %v", err)
 	}
-	if !respLua.RequiresLegacy || respLua.AutoApplied {
-		t.Fatalf("expected RequiresLegacy=true and AutoApplied=false, got %+v", respLua)
+	if !respLuaObs.RequiresLegacy || !respLuaObs.AutoApplied || respLuaObs.AppliedSites != 1 {
+		t.Fatalf("expected observe mode to auto-apply disabled draft with RequiresLegacy=true, got %+v", respLuaObs)
+	}
+	var luaSites []store.Site
+	st.DB.Where("group_id = ?", 1).Find(&luaSites)
+	if len(luaSites) != 1 || luaSites[0].Enabled {
+		t.Fatalf("expected 1 disabled lua draft site in observe mode, got %+v", luaSites)
+	}
+	if !apiSrv.hasImportArchive(uint(respLuaObs.ImportId)) {
+		t.Fatalf("expected original archive to be staged for one-click legacy promotion")
+	}
+
+	// 切到 managed 空组验证安全护栏：含原生 Lua 时不自动落托管草稿
+	st.DB.Where("group_id = ?", 1).Delete(&store.Site{})
+	st.DB.Where("group_id = ?", 1).Delete(&store.Upstream{})
+	if err := dep.SetManagementMode(1, deploy.ManagementModeManaged, "admin", "127.0.0.1"); err != nil {
+		t.Fatal(err)
+	}
+	respLuaMgd, err := ag.PushConfigSnapshot(context.Background(), luaArchive)
+	if err != nil {
+		t.Fatalf("lua PushConfigSnapshot (managed) failed: %v", err)
+	}
+	if !respLuaMgd.RequiresLegacy || respLuaMgd.AutoApplied {
+		t.Fatalf("expected managed mode with Lua to set RequiresLegacy=true and AutoApplied=false, got %+v", respLuaMgd)
+	}
+	if err := dep.SetManagementMode(1, deploy.ManagementModeObserve, "admin", "127.0.0.1"); err != nil {
+		t.Fatal(err)
 	}
 
 	// 4. 含 HTTPS 证书与私钥上报：证书加密写入证书库，报告 JSON 中绝不含私钥明文，内存暂存立即清空

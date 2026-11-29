@@ -443,3 +443,148 @@ func TestImportDoesNotDropMixedLoopbackServerAndReportsInvalidUpstreamParams(t *
 		}
 	}
 }
+
+func TestImportStandaloneWithRawLuaBlocksProducesLegacyReport(t *testing.T) {
+	mainConf := `http {
+    include conf.d/*.conf;
+}
+`
+	appConf := `upstream app_pool {
+    least_conn;
+    keepalive 64;
+    server 10.0.1.10:9001 weight=3 max_fails=5 fail_timeout=30s;
+}
+server {
+    listen 80;
+    server_name app.test.local;
+    location /api/ {
+        proxy_pass http://app_pool;
+    }
+}
+`
+	luaConf := `server {
+    listen 80;
+    server_name lua.test.local;
+    location = /lua/req1 {
+        access_by_lua_block {
+            local cjson = require "cjson.safe"
+            ngx.req.read_body()
+            local raw = ngx.req.get_body_data()
+            local obj = (raw and cjson.decode(raw)) or {}
+            if type(obj) == "table" then
+                obj.injected_by = "syedge-lua"
+            end
+            ngx.req.set_body_data(cjson.encode(obj))
+        }
+        proxy_pass http://app_pool;
+    }
+    location = /lua/resp1 {
+        proxy_pass http://app_pool;
+        header_filter_by_lua_block {
+            ngx.header["Content-Length"] = nil
+        }
+        body_filter_by_lua_block {
+            local chunk, eof = ngx.arg[1], ngx.arg[2]
+            if not eof then
+                ngx.arg[1] = nil
+                return
+            end
+            ngx.arg[1] = chunk
+        }
+    }
+}
+`
+	arch := tgz(t, map[string]string{
+		"syedge.conf":        mainConf,
+		"conf.d/app.conf":    appConf,
+		"conf.d/lua-15.conf": luaConf,
+	})
+	r, err := FromArchive(arch, opts)
+	if err != nil {
+		t.Fatalf("FromArchive failed on *_by_lua_block: %v", err)
+	}
+	if !r.Lua.RequiresLegacy {
+		t.Fatalf("expected Lua.RequiresLegacy=true, got %+v", r.Lua)
+	}
+	if len(r.Lua.References) != 3 {
+		t.Fatalf("expected 3 *_by_lua_block references, got %+v", r.Lua.References)
+	}
+	foundDep := false
+	for _, dep := range r.Lua.Dependencies {
+		if dep.Kind == "require" && dep.Target == "cjson.safe" {
+			foundDep = true
+		}
+	}
+	if !foundDep {
+		t.Fatalf("expected require cjson.safe dependency from *_by_lua_block, got %+v", r.Lua.Dependencies)
+	}
+	if app := find(r, "app"); app == nil || app.Status != StatusFull {
+		t.Fatalf("expected standard app site to still import cleanly, got %+v", app)
+	}
+	if luaSite := find(r, "lua"); luaSite == nil || !luaSite.Blocking() {
+		t.Fatalf("expected lua site to be reported with blocking issues, got %+v", luaSite)
+	}
+}
+
+func TestImportReturnRoutesBaselineProxyHTTPAndLoadModule(t *testing.T) {
+	mainConf := `load_module /home/atwasoft/syedge/modules/lua/ngx_http_lua_module.so;
+http {
+    include conf.d/*.conf;
+}
+`
+	appConf := `upstream api_pool {
+    server 10.0.1.10:9001;
+}
+server {
+    listen 80;
+    server_name app.test.local;
+    location = /health {
+        default_type application/json;
+        return 200 '{"status":"ok"}';
+    }
+    location = /notfound/n01 {
+        return 404;
+    }
+    location /api/svc01/ {
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Request-ID $request_id;
+        proxy_pass http://api_pool;
+    }
+}
+`
+	arch := tgz(t, map[string]string{
+		"syedge.conf":     mainConf,
+		"conf.d/app.conf": appConf,
+	})
+	r, err := FromArchive(arch, opts)
+	if err != nil {
+		t.Fatalf("FromArchive: %v", err)
+	}
+	if len(r.Lua.Missing) != 0 {
+		t.Fatalf("load_module .so must not be reported as missing archive file: %+v", r.Lua.Missing)
+	}
+	app := find(r, "app")
+	if app == nil {
+		t.Fatalf("app site missing: %+v", r.Sites)
+	}
+	if app.Status != StatusFull || app.Blocking() {
+		t.Fatalf("expected app site to be StatusFull with zero blocking issues, got status=%s issues=%+v", app.Status, app.Issues)
+	}
+	if app.ServerSnippet != "" || len(app.LocationSnippets) != 0 {
+		t.Fatalf("expected zero snippets for return + baseline proxy_http_version 1.1, got server=%q loc=%+v", app.ServerSnippet, app.LocationSnippets)
+	}
+	if len(app.Spec.Routes) != 3 {
+		t.Fatalf("expected 3 native routes, got %+v", app.Spec.Routes)
+	}
+	if app.Spec.Routes[0].Mode != "return" || app.Spec.Routes[0].Return == nil || app.Spec.Routes[0].Return.Code != 200 || app.Spec.Routes[0].Return.ContentType != "application/json" || app.Spec.Routes[0].Return.Body != `{"status":"ok"}` {
+		t.Fatalf("unexpected health return route: %+v", app.Spec.Routes[0])
+	}
+	if app.Spec.Routes[1].Mode != "return" || app.Spec.Routes[1].Return == nil || app.Spec.Routes[1].Return.Code != 404 || app.Spec.Routes[1].Return.Body != "" {
+		t.Fatalf("unexpected 404 return route: %+v", app.Spec.Routes[1])
+	}
+}

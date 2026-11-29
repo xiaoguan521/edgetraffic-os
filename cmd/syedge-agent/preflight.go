@@ -37,9 +37,39 @@ type preflightReport struct {
 	DigestDetail    string   `json:"digest_detail,omitempty"`
 	RootMaster      bool     `json:"root_master"`
 	HasLuaAddon     bool     `json:"has_lua_addon"`
+	LuaAddon        string   `json:"lua_addon,omitempty"`
 	HasNativeLua    bool     `json:"has_native_lua"`
 	RecommendedMode string   `json:"recommended_mode"`
 	Hints           []string `json:"hints"`
+}
+
+var luaAddonVersionRe = regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+(-[0-9]+)?$`)
+
+// detectLuaAddon 检查 modules/lua 附加包（与 agent 心跳 luaAddon() 口径一致），并兼容平铺 .so 布局。
+func detectLuaAddon(modulesDir string) (bool, string) {
+	luaDir := filepath.Join(modulesDir, "lua")
+	if vb, err := os.ReadFile(filepath.Join(luaDir, "VERSION")); err == nil {
+		bb, _ := os.ReadFile(filepath.Join(luaDir, "BASE"))
+		var v struct {
+			Version string `json:"version"`
+		}
+		base := strings.TrimSpace(string(bb))
+		if json.Unmarshal(vb, &v) == nil && luaAddonVersionRe.MatchString(v.Version) && (base == "standard" || base == "gmssl") {
+			return true, v.Version + "/" + base
+		}
+	}
+	for _, dir := range []string{luaDir, modulesDir} {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			continue
+		}
+		for _, e := range entries {
+			if strings.Contains(e.Name(), "lua") && strings.HasSuffix(e.Name(), ".so") {
+				return true, ""
+			}
+		}
+	}
+	return false, ""
 }
 
 var luaDirectiveRe = regexp.MustCompile(`(?m)^\s*(?:init|init_worker|ssl_certificate|set|rewrite|access|content|balancer|header_filter|body_filter|log)_by_lua(?:_block|_file)?\b`)
@@ -101,15 +131,8 @@ func preflightMain(args []string, out io.Writer) error {
 		}
 	}
 
-	// 检查 Lua 附加包是否存在
-	if entries, err := os.ReadDir(lay.Modules()); err == nil {
-		for _, e := range entries {
-			if strings.Contains(e.Name(), "lua") && strings.HasSuffix(e.Name(), ".so") {
-				rep.HasLuaAddon = true
-				break
-			}
-		}
-	}
+	// 检查 Lua 附加包是否存在（与 agent 心跳 luaAddon() 保持一致）
+	rep.HasLuaAddon, rep.LuaAddon = detectLuaAddon(lay.Modules())
 
 	// 静态扫描 current 主配置与 conf.d 是否包含原生 Lua 指令
 	currentConfDir, err := filepath.EvalSymlinks(filepath.Join(cr, "current"))
@@ -159,7 +182,11 @@ func preflightMain(args []string, out io.Writer) error {
 	_, _ = fmt.Fprintf(out, "配置根目录     : %s（当前版本：%s）\n", rep.ConfRoot, rep.CurrentRevision)
 	_, _ = fmt.Fprintf(out, "数据面进程     : %v（PID %d）\n", rep.MasterRunning, rep.MasterPID)
 	_, _ = fmt.Fprintf(out, "本地自定义配置 : %v\n", rep.HasCustomConfig)
-	_, _ = fmt.Fprintf(out, "Lua 附加包     : %v（配置含原生 Lua：%v）\n", rep.HasLuaAddon, rep.HasNativeLua)
+	if rep.LuaAddon != "" {
+		_, _ = fmt.Fprintf(out, "Lua 附加包     : true（%s；配置含原生 Lua：%v）\n", rep.LuaAddon, rep.HasNativeLua)
+	} else {
+		_, _ = fmt.Fprintf(out, "Lua 附加包     : %v（配置含原生 Lua：%v）\n", rep.HasLuaAddon, rep.HasNativeLua)
+	}
 	_, _ = fmt.Fprintf(out, "推荐接管方式   : %s\n", rep.RecommendedMode)
 	_, _ = fmt.Fprintf(out, "\n=== 接管前建议 ===\n")
 	for i, h := range rep.Hints {

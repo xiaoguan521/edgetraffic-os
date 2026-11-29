@@ -19,6 +19,7 @@ import (
 	"text/template"
 
 	"github.com/xiaoguan521/edgetraffic-os/internal/brand"
+	"github.com/xiaoguan521/edgetraffic-os/internal/render/conf"
 )
 
 //go:embed templates/*.tmpl
@@ -26,6 +27,7 @@ var tmplFS embed.FS
 
 var tmpl = template.Must(template.New("").Funcs(template.FuncMap{
 	"join":      strings.Join,
+	"quote":     conf.Quote,
 	"routeDir":  routeDir,
 	"indent":    indentSnippet,
 	"ident":     func(s string) string { return strings.ReplaceAll(s, "-", "_") }, // 变量名不能含 -

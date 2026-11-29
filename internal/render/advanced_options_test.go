@@ -144,3 +144,49 @@ func TestAdvancedOptionsValidation(t *testing.T) {
 		})
 	}
 }
+
+func TestReturnRouteRenderAndValidation(t *testing.T) {
+	in := Input{
+		Revision:   "r000011",
+		AllowedNet: []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")},
+		MimeTypes:  []byte("types {}\n"),
+		Sites: []Site{
+			{
+				Name:    "ret",
+				Domains: []string{"ret.example.com"},
+				Routes: []Route{
+					{Path: "/health", Match: "exact", Mode: "return", Return: &ReturnSpec{Code: 200, ContentType: "application/json", Body: `{"status":"ok"}`}},
+					{Path: "/notfound", Match: "exact", Mode: "return", Return: &ReturnSpec{Code: 404}},
+				},
+			},
+		},
+	}
+	b, err := Render(in)
+	if err != nil {
+		t.Fatalf("Render failed: %v", err)
+	}
+	site := string(b.Files["conf.d/site-ret.conf"])
+	for _, want := range []string{
+		`default_type  application/json;`,
+		`return  200  "{\"status\":\"ok\"}";`,
+		`return  404;`,
+	} {
+		if !strings.Contains(site, want) {
+			t.Errorf("site-ret.conf missing %q:\n%s", want, site)
+		}
+	}
+
+	for name, spec := range map[string]*ReturnSpec{
+		"nil spec":          nil,
+		"redirect 301 code": {Code: 301, Body: "https://example.com"},
+		"204 with body":     {Code: 204, Body: "nope"},
+		"bad content type":  {Code: 200, ContentType: "text/plain; evil=1"},
+		"nul in body":       {Code: 200, Body: "a\x00b"},
+	} {
+		bad := in
+		bad.Sites = []Site{{Name: "ret", Domains: []string{"ret.example.com"}, Routes: []Route{{Path: "/x", Match: "exact", Mode: "return", Return: spec}}}}
+		if err := bad.Validate(); err == nil {
+			t.Errorf("%s: expected validation error", name)
+		}
+	}
+}

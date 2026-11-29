@@ -173,6 +173,7 @@ func (s *Server) Handler() (http.Handler, error) {
 	a.GET("/imports/:id/report", role(store.RoleOperator), s.downloadImport)
 	a.GET("/imports/:id/review", role(store.RoleOperator), s.reviewImport)
 	a.POST("/imports/:id/apply", role(store.RoleOperator), s.writable, s.applyImport)
+	a.POST("/imports/:id/legacy-request", role(store.RoleAdmin), s.writable, s.feature(license.FeatureLua), s.promoteImportToLegacy)
 
 	// 自定义片段（P7，规格书 12.7）：每次变更都需另一人批准
 	a.GET("/snippets", s.listSnippets)

@@ -352,7 +352,8 @@ func (c *conv) scanLua(ds []*conf.Directive) {
 			ref.Target = luaReferenceTarget(name, d.Args)
 			if ref.Target != "" && (strings.HasSuffix(name, "_by_lua_file") || name == "load_module") {
 				ref.Resolution = "unverified"
-				if c.archive != nil && !strings.Contains(ref.Target, "$") {
+				// load_module 加载节点本机二进制 .so，不属于配置归档内容，不报“上传内容中未找到”
+				if strings.HasSuffix(name, "_by_lua_file") && c.archive != nil && !strings.Contains(ref.Target, "$") {
 					exact := path.Clean("/" + strings.TrimPrefix(ref.Target, "/"))
 					if _, ok := c.archive[exact]; ok {
 						ref.Resolved, ref.Resolution = exact, "exact"
@@ -367,6 +368,9 @@ func (c *conv) scanLua(ds []*conf.Directive) {
 				}
 			}
 			c.r.Lua.References = append(c.r.Lua.References, ref)
+			if d.RawBlock != "" {
+				c.scanLuaDependenciesAt(d.File, []byte(d.RawBlock), d.Line)
+			}
 		}
 		if d.IsBlock() {
 			c.scanLua(d.Block)
@@ -384,18 +388,17 @@ func containsString(xs []string, want string) bool {
 }
 
 func (c *conv) inventoryLuaAssets() {
-	if c.archive == nil {
-		return
-	}
-	for name, body := range c.archive {
-		lower := strings.ToLower(name)
-		if !strings.HasSuffix(lower, ".lua") && !strings.Contains(lower, "/lua/") && !strings.Contains(lower, "lualib/") {
-			continue
-		}
-		sum := sha256.Sum256(body)
-		c.r.Lua.Assets = append(c.r.Lua.Assets, LuaAsset{Path: name, Size: len(body), SHA256: hex.EncodeToString(sum[:])})
-		if strings.HasSuffix(lower, ".lua") {
-			c.scanLuaDependencies(name, body)
+	if c.archive != nil {
+		for name, body := range c.archive {
+			lower := strings.ToLower(name)
+			if !strings.HasSuffix(lower, ".lua") && !strings.Contains(lower, "/lua/") && !strings.Contains(lower, "lualib/") {
+				continue
+			}
+			sum := sha256.Sum256(body)
+			c.r.Lua.Assets = append(c.r.Lua.Assets, LuaAsset{Path: name, Size: len(body), SHA256: hex.EncodeToString(sum[:])})
+			if strings.HasSuffix(lower, ".lua") {
+				c.scanLuaDependenciesAt(name, body, 1)
+			}
 		}
 	}
 	sort.Slice(c.r.Lua.Assets, func(i, j int) bool { return c.r.Lua.Assets[i].Path < c.r.Lua.Assets[j].Path })
@@ -411,7 +414,10 @@ func (c *conv) inventoryLuaAssets() {
 
 var luaImportHint = regexp.MustCompile(`\b(require|dofile|loadfile)\s*\(?\s*["']([^"'\r\n]+)["']`)
 
-func (c *conv) scanLuaDependencies(name string, body []byte) {
+func (c *conv) scanLuaDependenciesAt(name string, body []byte, startLine int) {
+	if startLine <= 0 {
+		startLine = 1
+	}
 	for i, line := range strings.Split(string(body), "\n") {
 		if strings.HasPrefix(strings.TrimSpace(line), "--") {
 			continue
@@ -420,7 +426,7 @@ func (c *conv) scanLuaDependencies(name string, body []byte) {
 			if len(c.r.Lua.Dependencies) >= maxArchiveFiles {
 				return
 			}
-			dep := LuaDependency{File: name, Line: i + 1, Kind: m[1], Target: m[2], Status: "unverified"}
+			dep := LuaDependency{File: name, Line: startLine + i, Kind: m[1], Target: m[2], Status: "unverified"}
 			suffixes := []string{"/" + strings.TrimPrefix(path.Clean(m[2]), "/")}
 			if m[1] == "require" {
 				module := strings.ReplaceAll(m[2], ".", "/")
@@ -1152,6 +1158,7 @@ func (c *conv) route(x *conf.Directive, site string) (render.Route, []*conf.Dire
 		return r, nil, false
 	}
 	var rest []*conf.Directive
+	var defaultTypes []*conf.Directive
 	for _, d := range x.Block {
 		switch d.Name {
 		case "proxy_pass":
@@ -1164,21 +1171,35 @@ func (c *conv) route(x *conf.Directive, site string) (render.Route, []*conf.Dire
 			}
 			r.Mode, r.Proxy = "proxy", &render.ProxySpec{Upstream: up}
 		case "return":
-			if r.Mode != "" {
+			if r.Mode != "" || len(d.Args) == 0 || len(d.Args) > 2 {
+				return r, nil, false
+			}
+			code, err := strconv.Atoi(d.Args[0])
+			if err != nil {
 				return r, nil, false
 			}
 			switch {
-			case len(d.Args) == 1 && d.Args[0] == "403":
+			case len(d.Args) == 1 && code == 403:
 				r.Mode = "deny"
-			case len(d.Args) == 2:
-				code, _ := strconv.Atoi(d.Args[0])
+			case len(d.Args) == 2 && (code == 301 || code == 302 || code == 307 || code == 308):
 				r.Mode, r.Redirect = "redirect", &render.RedirectSpec{Code: code, To: d.Args[1]}
+				if (&render.Input{Revision: "r000000", Sites: []render.Site{{Name: "x0", Domains: []string{"x.example.com"}, Routes: []render.Route{r}}}}).Validate() != nil {
+					return r, nil, false
+				}
+			case code >= 200 && code <= 599 && (code < 300 || code >= 400):
+				spec := &render.ReturnSpec{Code: code}
+				if len(d.Args) == 2 {
+					spec.Body = d.Args[1]
+				}
+				r.Mode, r.Return = "return", spec
 				if (&render.Input{Revision: "r000000", Sites: []render.Site{{Name: "x0", Domains: []string{"x.example.com"}, Routes: []render.Route{r}}}}).Validate() != nil {
 					return r, nil, false
 				}
 			default:
 				return r, nil, false
 			}
+		case "default_type":
+			defaultTypes = append(defaultTypes, d)
 		case "deny":
 			if r.Mode != "" || len(d.Args) != 1 || d.Args[0] != "all" {
 				return r, nil, false
@@ -1198,15 +1219,34 @@ func (c *conv) route(x *conf.Directive, site string) (render.Route, []*conf.Dire
 			}
 			rest = append(rest, d)
 		case "proxy_http_version":
-			if !wsCandidate {
-				rest = append(rest, d)
+			if wsCandidate {
+				continue
 			}
+			if len(d.Args) == 1 && d.Args[0] == "1.1" {
+				continue // 平台基线 main.conf.tmpl 已全局启用 proxy_http_version 1.1
+			}
+			rest = append(rest, d)
 		default:
 			rest = append(rest, d)
 		}
 	}
 	if r.Mode == "" {
 		return r, nil, false
+	}
+	if len(defaultTypes) > 0 {
+		if r.Mode == "return" && r.Return != nil && len(defaultTypes) == 1 && len(defaultTypes[0].Args) == 1 {
+			cand := r
+			retCopy := *r.Return
+			retCopy.ContentType = defaultTypes[0].Args[0]
+			cand.Return = &retCopy
+			if (&render.Input{Revision: "r000000", Sites: []render.Site{{Name: "x0", Domains: []string{"x.example.com"}, Routes: []render.Route{cand}}}}).Validate() == nil {
+				r.Return = &retCopy
+			} else {
+				rest = append(rest, defaultTypes...)
+			}
+		} else {
+			rest = append(rest, defaultTypes...)
+		}
 	}
 	if wsCandidate {
 		if r.Proxy == nil {

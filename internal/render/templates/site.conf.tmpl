@@ -116,6 +116,15 @@ server {
         return  {{ $r.Redirect.Code }}  {{ $r.Redirect.To }};
 {{- else if eq $r.Mode "deny" }}
         return  403;
+{{- else if eq $r.Mode "return" }}
+{{- if $r.Return.ContentType }}
+        default_type  {{ quote $r.Return.ContentType }};
+{{- end }}
+{{- if $r.Return.Body }}
+        return  {{ $r.Return.Code }}  {{ quote $r.Return.Body }};
+{{- else }}
+        return  {{ $r.Return.Code }};
+{{- end }}
 {{- end }}
 {{- if $r.Snippet }}
         # 自定义片段（经审批）
