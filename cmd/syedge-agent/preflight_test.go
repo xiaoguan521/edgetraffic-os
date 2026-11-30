@@ -62,6 +62,57 @@ func TestPreflightDetectsStandaloneConfigAndLua(t *testing.T) {
 	}
 }
 
+func TestPreflightDetectsLuaAddonInSubdir(t *testing.T) {
+	root := t.TempDir()
+	confDir := filepath.Join(root, "conf", "releases", "r000000")
+	if err := os.MkdirAll(filepath.Join(confDir, "conf.d"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join("releases", "r000000"), filepath.Join(root, "conf", "current")); err != nil {
+		t.Fatal(err)
+	}
+	instJSON, _ := json.Marshal(map[string]any{"mode": "user", "root": root, "http_port": 8080, "https_port": 8443, "status_port": 18081})
+	if err := os.WriteFile(filepath.Join(root, "instance.json"), instJSON, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(confDir, brand.ConfName()), []byte("http {\n    include conf.d/*.conf;\n}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	luaVerDir := filepath.Join(root, "modules", "lua-1.30.8")
+	if err := os.MkdirAll(luaVerDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(luaVerDir, "VERSION"), []byte(`{"version":"1.30.8"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(luaVerDir, "BASE"), []byte("standard\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("lua-1.30.8", filepath.Join(root, "modules", "lua")); err != nil {
+		t.Fatal(err)
+	}
+
+	var buf bytes.Buffer
+	if err := preflightMain([]string{"-root", root, "-json"}, &buf); err != nil {
+		t.Fatalf("preflightMain failed: %v", err)
+	}
+	var rep preflightReport
+	if err := json.Unmarshal(buf.Bytes(), &rep); err != nil {
+		t.Fatalf("unmarshal report: %v\n%s", err, buf.String())
+	}
+	if !rep.HasLuaAddon || rep.LuaAddon != "1.30.8/standard" {
+		t.Fatalf("expected HasLuaAddon=true and LuaAddon=1.30.8/standard, got %+v", rep)
+	}
+
+	var human bytes.Buffer
+	if err := preflightMain([]string{"-root", root}, &human); err != nil {
+		t.Fatalf("preflightMain human failed: %v", err)
+	}
+	if !strings.Contains(human.String(), "1.30.8/standard") {
+		t.Fatalf("expected human output to include 1.30.8/standard, got:\n%s", human.String())
+	}
+}
+
 func TestExportConfigPackagesIncludesAndChecksRefs(t *testing.T) {
 	dir := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(dir, "conf.d"), 0o755); err != nil {

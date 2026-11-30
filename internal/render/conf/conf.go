@@ -15,12 +15,14 @@ import (
 )
 
 // Directive 是一条指令；Block 非 nil 表示带块（可以是空块）。
+// RawBlock 仅用于配置导入解析原生 *_by_lua_block 原始代码块，绝不由 Print 输出。
 type Directive struct {
-	Name  string
-	Args  []string
-	Block []*Directive
-	File  string
-	Line  int
+	Name     string
+	Args     []string
+	Block    []*Directive
+	RawBlock string
+	File     string
+	Line     int
 }
 
 // IsBlock 返回指令是否带块。
@@ -36,14 +38,135 @@ type Error struct {
 func (e *Error) Error() string { return fmt.Sprintf("%s:%d: %s", e.File, e.Line, e.Msg) }
 
 type token struct {
-	text   string
-	line   int
-	quoted bool
+	text     string
+	line     int
+	quoted   bool
+	rawBlock bool
+}
+
+func isRawLuaBlockDirective(name string) bool {
+	return strings.HasSuffix(strings.ToLower(name), "_by_lua_block")
+}
+
+// matchLuaLongBracket 检查 src[i:] 是否以 Lua 长括号（[[ 或 [=[ 等）开头。
+func matchLuaLongBracket(src []byte, i int) (eqCount int, nextIdx int, ok bool) {
+	if i >= len(src) || src[i] != '[' {
+		return 0, i, false
+	}
+	j := i + 1
+	for j < len(src) && src[j] == '=' {
+		j++
+	}
+	if j < len(src) && src[j] == '[' {
+		return j - i - 1, j + 1, true
+	}
+	return 0, i, false
+}
+
+// skipLuaLongBracket 从长括号内容起点跳过至匹配的 ]=*]。
+func skipLuaLongBracket(file string, src []byte, i, eqCount, startLine int) (int, int, error) {
+	line := startLine
+	for i < len(src) {
+		if src[i] == '\n' {
+			line++
+			i++
+			continue
+		}
+		if src[i] == ']' {
+			j := i + 1
+			for j < len(src) && src[j] == '=' && j-i-1 < eqCount {
+				j++
+			}
+			if j-i-1 == eqCount && j < len(src) && src[j] == ']' {
+				return j + 1, line, nil
+			}
+		}
+		i++
+	}
+	return i, line, &Error{file, startLine, "unterminated Lua long bracket"}
+}
+
+// scanLuaBlock 从开放的 "{" 开始，按 Lua 词法跳过配对的原始代码块（支持嵌套 {}、字符串、-- 注释与长括号）。
+func scanLuaBlock(file string, src []byte, openIdx, startLine int) (string, int, int, error) {
+	depth := 1
+	line := startLine
+	i := openIdx + 1
+	for i < len(src) {
+		ch := src[i]
+		switch ch {
+		case '\n':
+			line++
+			i++
+		case '-':
+			if i+1 < len(src) && src[i+1] == '-' {
+				i += 2
+				if eq, nextI, ok := matchLuaLongBracket(src, i); ok {
+					var err error
+					i, line, err = skipLuaLongBracket(file, src, nextI, eq, line)
+					if err != nil {
+						return "", i, line, err
+					}
+					continue
+				}
+				for i < len(src) && src[i] != '\n' {
+					i++
+				}
+				continue
+			}
+			i++
+		case '[':
+			if eq, nextI, ok := matchLuaLongBracket(src, i); ok {
+				var err error
+				i, line, err = skipLuaLongBracket(file, src, nextI, eq, line)
+				if err != nil {
+					return "", i, line, err
+				}
+				continue
+			}
+			i++
+		case '"', '\'':
+			q := ch
+			i++
+			for i < len(src) {
+				sc := src[i]
+				if sc == '\\' && i+1 < len(src) {
+					if src[i+1] == '\n' {
+						line++
+					}
+					i += 2
+					continue
+				}
+				if sc == q {
+					i++
+					break
+				}
+				if sc == '\n' {
+					line++
+					i++
+					break
+				}
+				i++
+			}
+		case '{':
+			depth++
+			i++
+		case '}':
+			depth--
+			if depth == 0 {
+				return string(src[openIdx+1 : i]), i + 1, line, nil
+			}
+			i++
+		default:
+			i++
+		}
+	}
+	return "", i, line, &Error{file, startLine, `unexpected end of file, expecting "}"`}
 }
 
 // lex 把源文本切成词：裸词、引号字符串，以及独立的 ; { }。
 func lex(file string, src []byte) ([]token, error) {
 	var toks []token
+	stmtName := ""
 	line := 1
 	i := 0
 	for i < len(src) {
@@ -58,8 +181,25 @@ func lex(file string, src []byte) ([]token, error) {
 			for i < len(src) && src[i] != '\n' {
 				i++
 			}
-		case ';', '{', '}':
+		case ';', '}':
 			toks = append(toks, token{text: string(c), line: line})
+			stmtName = ""
+			i++
+		case '{':
+			if isRawLuaBlockDirective(stmtName) {
+				start := line
+				body, nextI, endLine, err := scanLuaBlock(file, src, i, start)
+				if err != nil {
+					return nil, err
+				}
+				toks = append(toks, token{text: body, line: start, rawBlock: true})
+				stmtName = ""
+				i = nextI
+				line = endLine
+				continue
+			}
+			toks = append(toks, token{text: "{", line: line})
+			stmtName = ""
 			i++
 		case '"', '\'':
 			start := line
@@ -102,7 +242,11 @@ func lex(file string, src []byte) ([]token, error) {
 			if !closed {
 				return nil, &Error{file, start, "unterminated quoted string"}
 			}
-			toks = append(toks, token{text: b.String(), line: start, quoted: true})
+			text := b.String()
+			if stmtName == "" {
+				stmtName = text
+			}
+			toks = append(toks, token{text: text, line: start, quoted: true})
 		default:
 			var b strings.Builder
 			for i < len(src) {
@@ -135,7 +279,11 @@ func lex(file string, src []byte) ([]token, error) {
 				b.WriteByte(ch)
 				i++
 			}
-			toks = append(toks, token{text: b.String(), line: line})
+			text := b.String()
+			if stmtName == "" {
+				stmtName = text
+			}
+			toks = append(toks, token{text: text, line: line})
 		}
 	}
 	return toks, nil
@@ -172,7 +320,7 @@ func (p *parser) list(inBlock bool) ([]*Directive, error) {
 			p.pos++
 			return out, nil
 		}
-		if !t.quoted && (t.text == ";" || t.text == "{") {
+		if t.rawBlock || (!t.quoted && (t.text == ";" || t.text == "{")) {
 			return nil, &Error{p.file, t.line, fmt.Sprintf("unexpected %q (missing directive name)", t.text)}
 		}
 		d := &Directive{Name: t.text, File: p.file, Line: t.line, Args: []string{}}
@@ -183,6 +331,11 @@ func (p *parser) list(inBlock bool) ([]*Directive, error) {
 			}
 			a := p.toks[p.pos]
 			p.pos++
+			if a.rawBlock {
+				d.Block = []*Directive{}
+				d.RawBlock = a.text
+				break
+			}
 			if !a.quoted && a.text == ";" {
 				break
 			}

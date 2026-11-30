@@ -11,7 +11,7 @@ const emit = defineEmits<{ close: []; saved: []; upstreamCreated: [name: string]
 interface Route {
   path: string
   match: 'prefix' | 'exact'
-  mode: 'static' | 'proxy' | 'redirect' | 'deny'
+  mode: 'static' | 'proxy' | 'redirect' | 'deny' | 'return'
   static?: { index_html: string; bundle_id?: number; spa?: boolean }
   proxy?: {
     upstream: string
@@ -24,6 +24,7 @@ interface Route {
     buffering?: boolean
   }
   redirect?: { to: string; code: number }
+  return?: { code: number; content_type?: string; body?: string }
 }
 
 const blank = () => ({
@@ -210,6 +211,7 @@ function setMode(r: Route, m: Route['mode']) {
   if (m === 'static' && !r.static) r.static = { index_html: '', spa: false }
   if (m === 'proxy' && !r.proxy) r.proxy = { upstream: allUpstreams.value[0]?.name || '', buffering: true }
   if (m === 'redirect' && !r.redirect) r.redirect = { to: 'https://', code: 301 }
+  if (m === 'return' && !r.return) r.return = { code: 200, content_type: 'application/json', body: '' }
 }
 
 async function save() {
@@ -243,6 +245,12 @@ async function save() {
         o.proxy = p
       }
       if (r.mode === 'redirect') o.redirect = { to: r.redirect!.to, code: Number(r.redirect!.code) }
+      if (r.mode === 'return') {
+        const ret: any = { code: Number(r.return!.code) }
+        if (r.return?.content_type?.trim()) ret.content_type = r.return.content_type.trim()
+        if (r.return?.body) ret.body = r.return.body
+        o.return = ret
+      }
       return o
     }),
   }
@@ -273,6 +281,7 @@ const modes = [
   { label: '静态页面', value: 'static' },
   { label: '反向代理', value: 'proxy' },
   { label: '跳转', value: 'redirect' },
+  { label: '固定响应', value: 'return' },
   { label: '拒绝访问', value: 'deny' },
 ]
 </script>
@@ -385,6 +394,13 @@ const modes = [
               <a-input v-model:value="r.redirect!.to" class="code" style="flex: 1" placeholder="https://new.example.com/" />
               <a-select v-model:value="r.redirect!.code" style="width: 100px" :options="[301, 302, 307, 308].map((c) => ({ label: String(c), value: c }))" />
             </div>
+            <template v-else-if="r.mode === 'return'">
+              <div class="rline">
+                <a-input-number v-model:value="r.return!.code" :min="200" :max="599" style="width: 110px" placeholder="状态码" />
+                <a-input v-model:value="r.return!.content_type" class="code" style="flex: 1" placeholder="Content-Type（可选，如 application/json）" />
+              </div>
+              <a-textarea v-if="r.return!.code !== 204" v-model:value="r.return!.body" :rows="2" class="code" placeholder="响应正文（可选，如 {&quot;status&quot;:&quot;ok&quot;}；404/204 可留空）" />
+            </template>
             <div v-else class="deny">返回 403</div>
           </div>
         </template>

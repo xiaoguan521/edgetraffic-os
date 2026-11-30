@@ -91,3 +91,58 @@ func TestLegacyPackageNeedsTwoAdministratorsHTTP(t *testing.T) {
 	}
 	requireStatus(t, f.json(t, "admin2", http.MethodPost, base+"/legacy-approve", nil), http.StatusOK, "")
 }
+
+func TestPromoteImportToLegacyHTTP(t *testing.T) {
+	f := newImportHTTP(t)
+	now := time.Now().UTC()
+	raw, err := license.Sign(&license.Payload{V: 1, KID: "etos-ci-import", LicenseID: "legacy-promote-test", Customer: license.Customer{Name: "test"},
+		Edition: license.EditionProfessional, Features: []license.Feature{license.FeatureCore, license.FeatureLua},
+		IssuedAt: now.Add(-time.Hour), NotBefore: now.Add(-time.Hour), ExpiresAt: now.Add(365 * 24 * time.Hour),
+		Binding: license.Binding{Type: "installation_only", InstallationID: f.s.Lic.InstallationID()}}, f.key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = f.s.Lic.Import(raw, "admin"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.s.Deploy.SetManagementMode(f.group, deploy.ManagementModeObserve, "admin", ""); err != nil {
+		t.Fatal(err)
+	}
+
+	archive := makeTarGz(t, map[string]string{
+		"syedge.conf": "events {}\nhttp {\n  server {\n    listen 80;\n    server_name lua.example.com;\n    location / {\n      access_by_lua_block {\n        if true then ngx.exit(200) end\n      }\n    }\n  }\n}\n",
+	})
+	body, ct := uploadBody(t, f.group, "standalone.tar.gz", archive)
+	w := f.request("admin", http.MethodPost, "/imports", body, ct, true)
+	requireStatus(t, w, http.StatusOK, "")
+	var created struct {
+		Import           store.ConfigImport `json:"import"`
+		ArchiveAvailable bool               `json:"archive_available"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &created); err != nil {
+		t.Fatal(err)
+	}
+	if !created.ArchiveAvailable || created.Import.ID == 0 {
+		t.Fatalf("expected archive_available=true, got %+v", created)
+	}
+
+	promotePath := fmt.Sprintf("/imports/%d/legacy-request", created.Import.ID)
+	// 非管理员被拒绝
+	requireStatus(t, f.json(t, "operator", http.MethodPost, promotePath, map[string]any{"switch_to_legacy": true}), http.StatusForbidden, "")
+	// observe 模式未勾选 switch_to_legacy 时返回 409
+	requireStatus(t, f.json(t, "admin", http.MethodPost, promotePath, map[string]any{"switch_to_legacy": false}), http.StatusConflict, "LEGACY_MODE_REQUIRED")
+	// 勾选 switch_to_legacy 后自动切为 legacy 并提交审批单
+	pw := f.json(t, "admin", http.MethodPost, promotePath, map[string]any{"switch_to_legacy": true, "note": "一键转兼容包"})
+	requireStatus(t, pw, http.StatusOK, "")
+	var req store.ReleaseRequest
+	if err := json.Unmarshal(pw.Body.Bytes(), &req); err != nil {
+		t.Fatal(err)
+	}
+	if req.ID == 0 {
+		t.Fatalf("expected legacy release request id > 0, got %+v", req)
+	}
+	mode, err := f.s.Deploy.ManagementMode(f.group)
+	if err != nil || mode != deploy.ManagementModeLegacy {
+		t.Fatalf("expected group mode switched to legacy, got %q (%v)", mode, err)
+	}
+}

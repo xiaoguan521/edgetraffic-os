@@ -222,7 +222,7 @@ async function removeSite(s: any) {
   }
 }
 
-const modeText: Record<string, string> = { static: '静态', proxy: '代理', redirect: '跳转', deny: '拒绝' }
+const modeText: Record<string, string> = { static: '静态', proxy: '代理', redirect: '跳转', return: '响应', deny: '拒绝' }
 const siteCols = [
   { title: '站点', key: 'name' },
   { title: '路由', key: 'routes' },
@@ -381,6 +381,7 @@ const algoText: Record<string, string> = { round_robin: '轮询', least_conn: '�
               <span class="mode" :class="r.mode">{{ modeText[r.mode] }}</span>
               <span v-if="r.mode === 'proxy'" class="sub">{{ r.proxy.https ? 'https://' : '' }}{{ r.proxy.upstream }}{{ r.proxy.strip_prefix ? '（剥离前缀）' : '' }}</span>
               <span v-if="r.mode === 'redirect'" class="sub">{{ r.redirect.code }} {{ r.redirect.to }}</span>
+              <span v-if="r.mode === 'return'" class="sub">{{ r.return?.code }}{{ r.return?.content_type ? ` · ${r.return.content_type}` : '' }}</span>
             </div>
             <a v-if="record.spec.routes.length > 3" class="sub" style="color: #0e7c86" @click="expandedRoutes[record.id] = !expandedRoutes[record.id]">
               {{ expandedRoutes[record.id] ? '收起路由' : `+ 展开其余 ${record.spec.routes.length - 3} 条路由` }}

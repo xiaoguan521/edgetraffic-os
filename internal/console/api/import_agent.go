@@ -68,6 +68,7 @@ func (s *Server) HandleAgentConfigSnapshot(ctx context.Context, node *store.Node
 	if len(rep.Certificates) > 0 {
 		importCerts.Store(row.ID, &pendingCerts{certs: rep.Certificates, expires: time.Now().Add(importCertTTL)})
 	}
+	s.storeImportArchive(row.ID, archive)
 	if s.Audit != nil {
 		_ = s.Audit.Write(auditE{
 			Username: actor, IP: ip, Action: "config.import_analyze", ObjectType: "config_import", ObjectID: fmt.Sprint(row.ID),
@@ -100,8 +101,10 @@ func (s *Server) HandleAgentConfigSnapshot(ctx context.Context, node *store.Node
 			mode = m
 		}
 	}
-	safeAuto := (mode == deploy.ManagementModeObserve || (mode == deploy.ManagementModeManaged && g.CurrentRevisionID == "")) &&
-		siteCount == 0 && upCount == 0 && !requiresLegacy && (rep.Summary.Full+rep.Summary.Partial > 0)
+	// observe 模式绝不下发节点，即使含原生 Lua 也自动落为草稿（有问题站点自动停用），让运维接入后立即可在「站点与上游」看到已识别内容；
+	// managed 空组仅在不含原生 Lua 时自动落草稿，避免误把原生 Lua 站点当作纯托管发布。
+	safeAuto := siteCount == 0 && upCount == 0 && (rep.Summary.Full+rep.Summary.Partial > 0) &&
+		(mode == deploy.ManagementModeObserve || (mode == deploy.ManagementModeManaged && g.CurrentRevisionID == "" && !requiresLegacy))
 
 	if safeAuto {
 		res, statusCode, _, errMsg := s.applyImportByID(ctx, row.ID, actor, ip)
@@ -111,8 +114,13 @@ func (s *Server) HandleAgentConfigSnapshot(ctx context.Context, node *store.Node
 			resp.AppliedUpstreams = int32(len(res.Upstreams))
 			resp.AppliedCerts = int32(len(res.Certs))
 			resp.AppliedSnippets = int32(len(res.Snippets))
-			resp.Message = fmt.Sprintf("已自动导入为控制台草稿：站点 %d、上游 %d、证书 %d、待审片段 %d；请在控制台核对后显式发布",
-				len(res.Sites), len(res.Upstreams), len(res.Certs), len(res.Snippets))
+			if requiresLegacy {
+				resp.Message = fmt.Sprintf("已自动导入可识别草稿（站点 %d、上游 %d、证书 %d、待审片段 %d）；检测到原生 Lua 配置，可在“配置导入”一键转为兼容配置（legacy）审批发布",
+					len(res.Sites), len(res.Upstreams), len(res.Certs), len(res.Snippets))
+			} else {
+				resp.Message = fmt.Sprintf("已自动导入为控制台草稿：站点 %d、上游 %d、证书 %d、待审片段 %d；请在控制台核对后显式发布",
+					len(res.Sites), len(res.Upstreams), len(res.Certs), len(res.Snippets))
+			}
 			return resp, nil
 		}
 		resp.Message = fmt.Sprintf("已生成导入报告 #%d（自动转草稿未完成：%s），请在控制台“配置导入”页查看并应用", row.ID, errMsg)

@@ -29,6 +29,10 @@ const editorOpen = ref(false)
 const editing = ref<any>(null)
 const editorUpstreams = ref<any[]>([])
 const focusRoute = ref('')
+const legacyModalOpen = ref(false)
+const legacyNote = ref('')
+const legacyAllowRoot = ref(false)
+const legacySubmitting = ref(false)
 
 async function load() {
   if (!ws.groups.length) {
@@ -188,6 +192,7 @@ function routeText(r: any) {
   if (r.mode === 'proxy') return `代理 → ${r.proxy?.upstream || '未选择'}${r.proxy?.websocket ? ' · WebSocket' : ''}`
   if (r.mode === 'static') return r.static?.bundle_id ? `静态资源包 #${r.static.bundle_id}` : '静态页面'
   if (r.mode === 'redirect') return `跳转 ${r.redirect?.code} ${r.redirect?.to}`
+  if (r.mode === 'return') return `固定响应 ${r.return?.code}${r.return?.content_type ? ` (${r.return.content_type})` : ''}`
   return r.mode === 'deny' ? '拒绝访问' : String(r.mode || '—')
 }
 function compareRoutes(s: any) {
@@ -202,6 +207,32 @@ function compareRoutes(s: any) {
     const a = old.get(k), b = now.get(k)
     return { key: k, path: `${(a || b).match === 'exact' ? '= ' : ''}${(a || b).path}`, original: routeText(a), draft: routeText(b), status: !a ? '新增' : !b ? '移除' : routeText(a) !== routeText(b) ? '变更' : '相同' }
   })
+}
+function openLegacyModal() {
+  if (!current.value?.import) return
+  legacyNote.value = `从配置导入 #${current.value.import.id}（${current.value.import.file_name}）一键转为兼容配置包`
+  legacyAllowRoot.value = false
+  legacyModalOpen.value = true
+}
+async function submitLegacyFromImport() {
+  if (!current.value?.import) return
+  legacySubmitting.value = true
+  try {
+    await api.post(`/imports/${current.value.import.id}/legacy-request`, {
+      note: legacyNote.value.trim(),
+      switch_to_legacy: managementMode.value?.mode !== 'legacy',
+      allow_root_master: legacyAllowRoot.value,
+    })
+    legacyModalOpen.value = false
+    await ws.loadGroups(gid.value)
+    await load()
+    message.success('已一键提交兼容配置包审批申请，请由另一位管理员在发布页批准后下发')
+    router.push({ path: '/releases', query: returnQuery.value })
+  } catch (e) {
+    message.error(errMsg(e))
+  } finally {
+    legacySubmitting.value = false
+  }
 }
 function handoffToManaged() {
   Modal.confirm({
@@ -285,7 +316,13 @@ watch(
           message="请逐项核对未转换内容；包含问题的站点可能处于停用状态，应用为草稿并不代表迁移完成。" />
         <a-alert v-if="rep.lua?.requires_legacy" type="warning" show-icon style="margin-top: 12px"
           :message="`检测到 ${rep.lua.references?.length || 0} 项原生 Lua 配置：不能直接转为受限托管脚本`"
-          :description="`报告已记录 ${rep.lua.assets?.length || 0} 个文件。未精确匹配的引用和 ${rep.lua.dependencies?.length || 0} 项脚本依赖线索需要人工确认节点路径及运行环境。${rep.lua.missing?.length ? `上传内容中未找到：${rep.lua.missing.join('、')}。` : ''}`" />
+          :description="`报告已记录 ${rep.lua.assets?.length || 0} 个文件。未精确匹配的引用和 ${rep.lua.dependencies?.length || 0} 项脚本依赖线索需要人工确认节点路径及运行环境。${rep.lua.missing?.length ? `上传内容中未找到：${rep.lua.missing.join('、')}。` : ''}`">
+          <template #action>
+            <a-button v-if="current.archive_available && session.can('admin')" type="primary" size="small" :disabled="!session.writable" @click="openLegacyModal">
+              一键转为兼容配置包
+            </a-button>
+          </template>
+        </a-alert>
         <div v-if="rep.lua?.references?.some((r: any) => r.resolution === 'unverified')" class="sub" style="margin-top: 8px">
           待确认引用：{{ rep.lua.references.filter((r: any) => r.resolution === 'unverified').map((r: any) => r.target + (r.candidate ? `（可能是 ${r.candidate}）` : '')).filter(Boolean).join('、') }}
         </div>
@@ -435,6 +472,19 @@ watch(
       </a-table>
     </section>
     <SiteEditor :open="editorOpen" :site="editing" :group-id="gid" :upstreams="editorUpstreams" :focus-route="focusRoute" migration @close="editorOpen = false" @saved="savedSite" />
+    <a-modal v-model:open="legacyModalOpen" title="一键转为兼容配置包（Legacy）并提交审批" ok-text="确认提交审批" :confirm-loading="legacySubmitting" @ok="submitLegacyFromImport">
+      <a-alert type="info" show-icon style="margin-bottom: 12px"
+        message="直接使用本次上报的完整配置归档提交兼容配置包审批，无需回节点执行 export-config 或重新上传。"
+        :description="managementMode?.mode !== 'legacy' ? '提交时会自动将当前节点组切换为“兼容配置（legacy）”模式，并需由另一位管理员批准后才可下发。' : '提交后需由另一位管理员批准才可下发，全量保留原有 Lua 与站点配置。'" />
+      <a-form layout="vertical">
+        <a-form-item label="发布说明">
+          <a-input v-model:value="legacyNote" :maxlength="500" />
+        </a-form-item>
+        <a-form-item>
+          <a-checkbox v-model:checked="legacyAllowRoot">允许在 master 以 root 运行的节点上加载（仅兼容模式节点需要）</a-checkbox>
+        </a-form-item>
+      </a-form>
+    </a-modal>
   </div>
 </template>
 

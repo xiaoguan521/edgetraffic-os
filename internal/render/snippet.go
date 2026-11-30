@@ -199,6 +199,9 @@ func (c *checker) one(d *conf.Directive, scope SnippetScope, allow map[string]bo
 	case strings.Contains(name, "lua"), strings.HasPrefix(name, "perl"), strings.HasPrefix(name, "js_"):
 		c.bad(d, "不允许脚本指令")
 		return
+	case d.RawBlock != "":
+		c.bad(d, "不允许原始代码块")
+		return
 	case !allow[name]:
 		c.bad(d, "该插入点不允许此指令")
 		return

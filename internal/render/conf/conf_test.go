@@ -133,3 +133,82 @@ func TestQuoteNeutralizesInjection(t *testing.T) {
 		t.Error("newline must be escaped")
 	}
 }
+
+func TestParseRawLuaBlocks(t *testing.T) {
+	src := `server {
+    listen 80;
+    server_name lua.example.com;
+
+    location = /lua/route1 {
+        set $lua_target "up_b1";
+        access_by_lua_block {
+            -- don't break on apostrophe or } in comment
+            --[[ long comment with } and "quote" ]]
+            local cjson = require "cjson.safe"
+            local t = { a = "}", b = [[}]] , c = [=[} ]=]=] }
+            local arr = {1, 2}
+            if #arr > 0 and ngx.req.get_headers()["X-Canary"] == "1" then
+                ngx.var.lua_target = "up_b2"
+            end
+        }
+        set_by_lua_block $tag {
+            return "v1"
+        }
+        proxy_pass http://$lua_target;
+    }
+
+    location /after {
+        return 200 "ok";
+    }
+}
+`
+	ds, err := Parse("lua.conf", []byte(src))
+	if err != nil {
+		t.Fatalf("Parse failed: %v", err)
+	}
+	if len(ds) != 1 || ds[0].Name != "server" {
+		t.Fatalf("unexpected top directives: %+v", ds)
+	}
+	srv := ds[0]
+	if len(srv.Block) != 4 {
+		t.Fatalf("expected 4 directives in server, got %d", len(srv.Block))
+	}
+	loc1 := srv.Block[2]
+	if loc1.Name != "location" || len(loc1.Block) != 4 {
+		t.Fatalf("unexpected loc1: %+v", loc1)
+	}
+	accessLua := loc1.Block[1]
+	if accessLua.Name != "access_by_lua_block" || !accessLua.IsBlock() || accessLua.Line != 7 {
+		t.Fatalf("unexpected access_by_lua_block: %+v", accessLua)
+	}
+	if !strings.Contains(accessLua.RawBlock, `require "cjson.safe"`) {
+		t.Fatalf("expected RawBlock to retain Lua source, got %q", accessLua.RawBlock)
+	}
+	setLua := loc1.Block[2]
+	if setLua.Name != "set_by_lua_block" || len(setLua.Args) != 1 || setLua.Args[0] != "$tag" || setLua.Line != 17 {
+		t.Fatalf("unexpected set_by_lua_block: %+v", setLua)
+	}
+	proxyPass := loc1.Block[3]
+	if proxyPass.Name != "proxy_pass" || proxyPass.Line != 20 {
+		t.Fatalf("expected proxy_pass at line 20, got %+v", proxyPass)
+	}
+	loc2 := srv.Block[3]
+	if loc2.Name != "location" || loc2.Line != 23 {
+		t.Fatalf("expected second location at line 23, got %+v", loc2)
+	}
+}
+
+func TestParseRawLuaBlockUnclosed(t *testing.T) {
+	src := `server {
+    location /x {
+        access_by_lua_block {
+            if true then
+                ngx.exit(403)
+            end
+    }
+}
+`
+	if _, err := Parse("bad.conf", []byte(src)); err == nil {
+		t.Fatal("expected error for unclosed *_by_lua_block")
+	}
+}

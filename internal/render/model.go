@@ -98,10 +98,11 @@ func (in Input) HasGM() bool {
 type Route struct {
 	Path     string        `json:"path"`
 	Match    string        `json:"match"` // prefix | exact
-	Mode     string        `json:"mode"`  // static | proxy | redirect | deny
+	Mode     string        `json:"mode"`  // static | proxy | redirect | deny | return
 	Static   *StaticSpec   `json:"static,omitempty"`
 	Proxy    *ProxySpec    `json:"proxy,omitempty"`
 	Redirect *RedirectSpec `json:"redirect,omitempty"`
+	Return   *ReturnSpec   `json:"return,omitempty"`
 
 	Snippet string `json:"-"` // 已审批的 location 层自定义片段
 	// LuaScripts 是已审批的自定义 Lua 脚本（执行阶段 → 脚本），由控制台按审批状态填入（luascript.go）
@@ -160,6 +161,17 @@ type RedirectSpec struct {
 	To   string `json:"to"`
 	Code int    `json:"code"`
 }
+
+// ReturnSpec 定义固定响应路由（如 404 占位、JSON 健康检查、维护页等）。
+type ReturnSpec struct {
+	Code        int    `json:"code"`
+	ContentType string `json:"content_type,omitempty"`
+	Body        string `json:"body,omitempty"`
+}
+
+const maxReturnBody = 16 << 10
+
+var returnContentTypeRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]{0,63}/[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]{0,63}(;\s*charset=[A-Za-z0-9._-]{1,32})?$`)
 
 // UpstreamGroup 是一组回源服务器。
 type UpstreamGroup struct {
@@ -385,6 +397,22 @@ func (r *Route) validateMode(ups map[string]bool) error {
 			return err
 		}
 	case "deny":
+	case "return":
+		if r.Return == nil {
+			return fmt.Errorf("return spec required")
+		}
+		if r.Return.Code < 200 || r.Return.Code > 599 || (r.Return.Code >= 300 && r.Return.Code < 400) {
+			return fmt.Errorf("return code must be 200-299 or 400-599")
+		}
+		if r.Return.ContentType != "" && !returnContentTypeRe.MatchString(r.Return.ContentType) {
+			return fmt.Errorf("invalid return content_type %q", r.Return.ContentType)
+		}
+		if len(r.Return.Body) > maxReturnBody || strings.ContainsRune(r.Return.Body, 0) {
+			return fmt.Errorf("return body larger than %d bytes or contains NUL", maxReturnBody)
+		}
+		if r.Return.Code == 204 && r.Return.Body != "" {
+			return fmt.Errorf("status 204 cannot have a response body")
+		}
 	default:
 		return fmt.Errorf("unknown mode %q", r.Mode)
 	}
