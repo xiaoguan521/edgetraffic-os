@@ -24,9 +24,11 @@ RUN CGO_ENABLED=0 go build -mod=vendor -trimpath \
       -o /out/ ./cmd/syedge-agent ./cmd/syedge-wrapper
 
 FROM ubuntu:24.04
-ENV DEBIAN_FRONTEND=noninteractive
+ENV DEBIAN_FRONTEND=noninteractive \
+    TZ=Asia/Shanghai
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      libpcre2-8-0 libssl3t64 zlib1g sudo ca-certificates curl procps libcap2-bin \
+      libpcre2-8-0 libssl3t64 zlib1g sudo ca-certificates curl procps libcap2-bin tzdata \
+    && ln -snf /usr/share/zoneinfo/Asia/Shanghai /etc/localtime && echo Asia/Shanghai > /etc/timezone \
     && rm -rf /var/lib/apt/lists/*
 RUN groupadd -r syedge && useradd -r -g syedge -s /usr/sbin/nologin syedge \
  && useradd -r -g syedge -s /usr/sbin/nologin syedge-agent

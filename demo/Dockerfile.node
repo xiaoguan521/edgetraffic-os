@@ -21,9 +21,12 @@ RUN CGO_ENABLED=0 go build -mod=vendor -trimpath -ldflags "-s -w -X github.com/x
 
 FROM ubuntu:24.04
 ARG UBUNTU_MIRROR=""
+ENV TZ=Asia/Shanghai
 RUN if [ -n "$UBUNTU_MIRROR" ]; then sed -i "s|^URIs: .*|URIs: ${UBUNTU_MIRROR%/}/|" /etc/apt/sources.list.d/ubuntu.sources; fi \
- && apt-get update && apt-get install -y --no-install-recommends libpcre2-8-0 libssl3t64 zlib1g sudo \
-      ca-certificates curl procps libcap2-bin && rm -rf /var/lib/apt/lists/*
+ && DEBIAN_FRONTEND=noninteractive apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends libpcre2-8-0 libssl3t64 zlib1g sudo \
+      ca-certificates curl procps libcap2-bin tzdata \
+ && ln -snf /usr/share/zoneinfo/Asia/Shanghai /etc/localtime && echo Asia/Shanghai > /etc/timezone \
+ && rm -rf /var/lib/apt/lists/*
 RUN groupadd -r syedge && useradd -r -g syedge -s /usr/sbin/nologin syedge \
  && useradd -r -g syedge -s /usr/sbin/nologin syedge-agent
 COPY --from=syedge /out/ /tmp/syedge/

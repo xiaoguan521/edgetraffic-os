@@ -3,9 +3,13 @@
 # syedge 在 Ubuntu 22.04 上编译，运行时基础镜像保持一致。
 FROM ubuntu:22.04
 ARG SYEDGE_PREFIX=/opt/syedge
-ENV SYEDGE_PREFIX=${SYEDGE_PREFIX}
-RUN apt-get update && apt-get install -y --no-install-recommends libpcre2-8-0 libssl3 zlib1g sudo \
-      ca-certificates curl procps && rm -rf /var/lib/apt/lists/*
+ENV SYEDGE_PREFIX=${SYEDGE_PREFIX} \
+    TZ=Asia/Shanghai
+RUN DEBIAN_FRONTEND=noninteractive apt-get update && \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends libpcre2-8-0 libssl3 zlib1g sudo \
+      ca-certificates curl procps tzdata && \
+    ln -snf /usr/share/zoneinfo/Asia/Shanghai /etc/localtime && echo Asia/Shanghai > /etc/timezone && \
+    rm -rf /var/lib/apt/lists/*
 RUN groupadd -r syedge && useradd -r -g syedge -s /usr/sbin/nologin syedge \
  && useradd -r -g syedge -s /usr/sbin/nologin syedge-agent
 COPY node/rootfs${SYEDGE_PREFIX} ${SYEDGE_PREFIX}

@@ -53,8 +53,8 @@ services:
       timeout: 5s
       retries: 3
       start_period: 15s
-    # 需要时区或额外环境变量可加 environment；日志里的时间默认是 UTC
-    # environment: { TZ: Asia/Shanghai }
+    # 镜像默认使用 Asia/Shanghai（UTC+8）；如需改回 UTC 或其他时区可通过 environment 覆盖
+    # environment: { TZ: UTC }
 
 # ---------------------------------------------------------------------------
 # 目录对应（宿主机 -> 配置里写的路径；include 一律用相对路径，文件路径写绝对路径）
