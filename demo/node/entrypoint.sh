@@ -7,7 +7,8 @@
 #  3. 捕获 SIGHUP（docker compose kill -s HUP syedge）：先准备目录并执行 -t 校验，通过后无中断热加载（-s reload）；
 #     捕获 SIGUSR1（docker compose kill -s USR1 syedge）：重新打开日志文件（-s reopen）；
 #     捕获 SIGTERM/SIGINT：优雅排空退出（-s quit）；
-#  4. 注册完成后以 syedge-agent 用户自动运行 agent（提权只经 sudo + syedge-wrapper）。
+#  4. 按 SYEDGE_LOG_ROTATE（默认 daily）以 syedge 用户后台自动轮转日志（SYEDGE_LOG_KEEP=14、SYEDGE_LOG_MAX_MB=256，设为 off 关闭）；
+#  5. 注册完成后以 syedge-agent 用户自动运行 agent（提权只经 sudo + syedge-wrapper）。
 set -euo pipefail
 
 R="${SYEDGE_PREFIX:-/opt/syedge}"
@@ -185,7 +186,19 @@ asyedge
 echo "syedge started: $("$BIN" -v 2>&1)"
 
 agent_pid=""
+rotator_pid=""
 stopping=0
+
+start_log_rotator() {
+  local mode="${SYEDGE_LOG_ROTATE:-daily}"
+  case "$mode" in
+    ""|[Oo][Ff][Ff]) return 0 ;;
+  esac
+  setpriv --reuid=syedge --regid=syedge --init-groups -- syedge-agent rotate-logs -prefix "$R" &
+  rotator_pid=$!
+}
+
+start_log_rotator
 
 reload_syedge() {
   echo "SIGHUP received: preparing writable dirs and testing config..."
@@ -205,6 +218,9 @@ reopen_syedge() {
 
 stop_all() {
   stopping=1
+  if [[ -n "$rotator_pid" ]]; then
+    kill "$rotator_pid" 2>/dev/null || true
+  fi
   asyedge -s quit || true
   if [[ -n "$agent_pid" ]]; then
     kill "$agent_pid" 2>/dev/null || true

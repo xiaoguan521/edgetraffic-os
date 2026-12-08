@@ -18,11 +18,13 @@ import (
 
 // Rotator 轮转一组日志文件。
 type Rotator struct {
-	Files    []string
-	Keep     int          // 每个文件保留的历史份数
-	MaxBytes int64        // 超过即当天也轮转；0 表示只按天
-	Reopen   func() error // 让数据面重新打开日志（经 wrapper reopen）
-	Now      func() time.Time
+	Files        []string
+	Dir          string       // 可选目录：每次检查自动发现该目录下的 *.log 与 *.json 普通文件（与 Files 合并去重）
+	Keep         int          // 每个文件保留的历史份数
+	MaxBytes     int64        // 超过即当天也轮转；0 表示只按天
+	DisableDaily bool         // 为 true 时不按跨天轮转，仅按 MaxBytes 轮转
+	Reopen       func() error // 让数据面重新打开日志（经 wrapper 或数据面 reopen）
+	Now          func() time.Time
 
 	day string // 上次检查所在的日期
 }
@@ -34,16 +36,50 @@ func (r *Rotator) now() time.Time {
 	return time.Now()
 }
 
+// targetFiles 合并显式配置的文件列表与 Dir 中发现的 *.log / *.json 普通文件。
+func (r *Rotator) targetFiles() []string {
+	seen := make(map[string]bool, len(r.Files))
+	out := make([]string, 0, len(r.Files))
+	add := func(p string) {
+		if p == "" {
+			return
+		}
+		clean := filepath.Clean(p)
+		if !seen[clean] {
+			seen[clean] = true
+			out = append(out, clean)
+		}
+	}
+	for _, f := range r.Files {
+		add(f)
+	}
+	if r.Dir != "" {
+		if ents, err := os.ReadDir(r.Dir); err == nil {
+			for _, e := range ents {
+				if !e.Type().IsRegular() {
+					continue
+				}
+				name := e.Name()
+				if strings.HasSuffix(name, ".log") || strings.HasSuffix(name, ".json") {
+					add(filepath.Join(r.Dir, name))
+				}
+			}
+		}
+	}
+	return out
+}
+
 // Check 执行一次检查，返回轮转的文件数。
 func (r *Rotator) Check() (int, error) {
 	now := r.now()
 	today := now.Format("20060102")
-	daily := r.day != "" && r.day != today // 第一次检查不知道文件属于哪一天，不按天轮转
+	daily := !r.DisableDaily && r.day != "" && r.day != today // 第一次检查不知道文件属于哪一天，不按天轮转
 	r.day = today
+	files := r.targetFiles()
 	var rotated []string
-	for _, f := range r.Files {
-		st, err := os.Stat(f)
-		if err != nil || st.Size() == 0 {
+	for _, f := range files {
+		st, err := os.Lstat(f)
+		if err != nil || !st.Mode().IsRegular() || st.Size() == 0 {
 			continue
 		}
 		if !daily && (r.MaxBytes <= 0 || st.Size() < r.MaxBytes) {
@@ -69,7 +105,7 @@ func (r *Rotator) Check() (int, error) {
 			errs = append(errs, err)
 		}
 	}
-	for _, f := range r.Files {
+	for _, f := range files {
 		errs = append(errs, r.prune(f))
 	}
 	return len(rotated), errors.Join(errs...)

@@ -101,3 +101,82 @@ func TestReopenFailureKeepsFiles(t *testing.T) {
 		}
 	}
 }
+
+func TestRotateDirDiscovery(t *testing.T) {
+	dir := t.TempDir()
+	access := filepath.Join(dir, "access.json")
+	custom := filepath.Join(dir, "shop.access.log")
+	ignored := filepath.Join(dir, "readme.txt")
+	link := filepath.Join(dir, "link.log")
+	sub := filepath.Join(dir, "sub.log")
+	_ = os.WriteFile(access, []byte("{\"a\":1}\n"), 0o644)
+	_ = os.WriteFile(custom, []byte("line1\n"), 0o644)
+	_ = os.WriteFile(ignored, []byte("keep me\n"), 0o644)
+	_ = os.Symlink(custom, link)
+	_ = os.Mkdir(sub, 0o755)
+
+	reopened := 0
+	now := time.Date(2026, 12, 8, 23, 55, 0, 0, time.UTC)
+	r := &Rotator{
+		Dir:      dir,
+		Keep:     2,
+		MaxBytes: 1 << 20,
+		Reopen: func() error {
+			reopened++
+			return nil
+		},
+		Now: func() time.Time { return now },
+	}
+
+	if n, err := r.Check(); err != nil || n != 0 {
+		t.Fatalf("first check: n=%d err=%v", n, err)
+	}
+	now = now.Add(10 * time.Minute) // 跨天到 2026-12-09 00:05
+	n, err := r.Check()
+	if err != nil || n != 2 || reopened != 1 {
+		t.Fatalf("daily dir rotate: n=%d err=%v reopened=%d", n, err, reopened)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "access.json.20261209-000500.gz")); err != nil {
+		t.Fatalf("missing rotated access.json: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "shop.access.log.20261209-000500.gz")); err != nil {
+		t.Fatalf("missing rotated shop.access.log: %v", err)
+	}
+	if _, err := os.Stat(ignored); err != nil {
+		t.Fatalf("non-log file should stay untouched: %v", err)
+	}
+	if fi, err := os.Lstat(link); err != nil || fi.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("symlink should not be rotated: fi=%v err=%v", fi, err)
+	}
+	if fi, err := os.Stat(sub); err != nil || !fi.IsDir() {
+		t.Fatalf("directory should not be rotated: fi=%v err=%v", fi, err)
+	}
+}
+
+func TestRotateDisableDaily(t *testing.T) {
+	dir := t.TempDir()
+	f := filepath.Join(dir, "access.json")
+	_ = os.WriteFile(f, []byte("small\n"), 0o644)
+
+	now := time.Date(2026, 12, 8, 23, 55, 0, 0, time.UTC)
+	r := &Rotator{
+		Dir:          dir,
+		Keep:         2,
+		MaxBytes:     16,
+		DisableDaily: true,
+		Now:          func() time.Time { return now },
+	}
+	if n, err := r.Check(); err != nil || n != 0 {
+		t.Fatalf("first check: n=%d err=%v", n, err)
+	}
+	// 跨天但未超过 MaxBytes：不轮转
+	now = now.Add(24 * time.Hour)
+	if n, err := r.Check(); err != nil || n != 0 {
+		t.Fatalf("cross-day with DisableDaily should not rotate: n=%d err=%v", n, err)
+	}
+	// 超过 MaxBytes：触发轮转
+	_ = os.WriteFile(f, []byte("0123456789abcdef0123"), 0o644)
+	if n, err := r.Check(); err != nil || n != 1 {
+		t.Fatalf("size threshold should rotate: n=%d err=%v", n, err)
+	}
+}

@@ -73,6 +73,16 @@ func main() {
 		}
 		return
 	}
+	if cmd == "rotate-logs" {
+		if err := rotateLogsMain(args, os.Stderr); err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				return
+			}
+			fmt.Fprintln(os.Stderr, brand.Agent()+":", err)
+			os.Exit(1)
+		}
+		return
+	}
 	if cmd == "package-defaults" { // 打包时使用：写入初始版本与独立模式文件
 		if len(args) != 2 || args[0] != "-out" {
 			fmt.Fprintln(os.Stderr, "usage: "+brand.Agent()+" package-defaults -out <安装根目录的暂存目录>")
@@ -259,7 +269,7 @@ func pushLocalConfig(ctx context.Context, a *conn.Agent, confRoot string, includ
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: "+brand.Agent()+" bootstrap | enroll -server H:P -token T -ca-fingerprint F [-replace-local-config] [-import-config] [-import-certs] | push-config [-import-certs] | run [-c <配置文件>] | preflight | export-config | backup-config | version | firewall render|covers ...")
+	fmt.Fprintln(os.Stderr, "usage: "+brand.Agent()+" bootstrap | enroll -server H:P -token T -ca-fingerprint F [-replace-local-config] [-import-config] [-import-certs] | push-config [-import-certs] | run [-c <配置文件>] | rotate-logs | preflight | export-config | backup-config | version | firewall render|covers ...")
 	os.Exit(2)
 }
 

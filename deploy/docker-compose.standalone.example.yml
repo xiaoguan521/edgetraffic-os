@@ -53,8 +53,16 @@ services:
       timeout: 5s
       retries: 3
       start_period: 15s
-    # 镜像默认使用 Asia/Shanghai（UTC+8）；如需改回 UTC 或其他时区可通过 environment 覆盖
-    # environment: { TZ: UTC }
+    # 镜像默认使用 Asia/Shanghai（UTC+8）且自动按日轮转日志（不依赖宿主机 logrotate）。
+    # 可通过 environment 调整时区与日志轮转参数：
+    #   SYEDGE_LOG_ROTATE: daily（默认，按日+大小）| size（仅按大小）| off（关闭，交给宿主机 logrotate）
+    #   SYEDGE_LOG_KEEP:   14（默认，每个日志文件保留的 .gz 归档份数；0 表示不清理）
+    #   SYEDGE_LOG_MAX_MB: 256（默认，单文件超过该 MiB 当天也轮转；0 表示不限）
+    # environment:
+    #   TZ: Asia/Shanghai
+    #   SYEDGE_LOG_ROTATE: daily
+    #   SYEDGE_LOG_KEEP: "14"
+    #   SYEDGE_LOG_MAX_MB: "256"
 
 # ---------------------------------------------------------------------------
 # 目录对应（宿主机 -> 配置里写的路径；include 一律用相对路径，文件路径写绝对路径）

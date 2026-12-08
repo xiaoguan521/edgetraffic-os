@@ -39,7 +39,7 @@ func parseAgentInvocation(args []string) (string, []string, error) {
 	}
 	cmd, rest := args[0], args[1:]
 	if leading {
-		if cmd == "firewall" || cmd == "package-defaults" {
+		if cmd == "firewall" || cmd == "package-defaults" || cmd == "rotate-logs" {
 			return "", nil, fmt.Errorf("%s 不使用 agent 配置文件", cmd)
 		}
 		rest = append([]string{"--config", config}, rest...)
