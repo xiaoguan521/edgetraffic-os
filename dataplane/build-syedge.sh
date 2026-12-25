@@ -101,7 +101,9 @@ if [[ $STATIC -eq 1 ]]; then
     TLS_DIR=$(fetch_dep openssl "$OPENSSL_URL" "$OPENSSL_SHA256")
     DEP_OPTS=(--with-openssl="$TLS_DIR" --with-openssl-opt="no-shared no-tests no-docs")
   fi
-  DEP_OPTS+=(--with-pcre="$PCRE2_DIR" --with-pcre-jit --with-zlib="$ZLIB_DIR")
+  # PCRE2 10.50 起静态库默认隐藏符号（PCRE2_STATIC + -fvisibility=hidden），导致动态加载的 Lua 模块无法解析 pcre2_*_8；
+  # 显式传入 -fvisibility=default 恢复静态 PCRE2 符号的动态导出（与 10.49 及之前一致）。
+  DEP_OPTS+=(--with-pcre="$PCRE2_DIR" --with-pcre-opt="-O2 -fvisibility=default" --with-pcre-jit --with-zlib="$ZLIB_DIR")
   # 静态 OpenSSL / PCRE2 只链入核心用到的目标文件：固定导出 Lua 附加包需要的函数（不影响任何行为）
   u=""
   while read -r sym; do
