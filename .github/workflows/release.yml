@@ -46,6 +46,7 @@ jobs:
       version: ${{ steps.v.outputs.version }}
       image_tag: ${{ steps.v.outputs.image_tag }}
       release: ${{ steps.v.outputs.release }}
+      release_id: ${{ steps.prep.outputs.release_id }}
       stable: ${{ steps.v.outputs.stable }}
       gotags: ${{ steps.v.outputs.gotags }}
     steps:
@@ -83,7 +84,8 @@ jobs:
           # 正式版本必须内置正式签名公钥、且不含演示密钥；否则在建草稿之前就失败
           go test -mod=vendor -tags release -count=1 -run 'TestReleaseKeyRing|TestProductionKeyTable' ./internal/license/
           go test -mod=vendor -tags release -count=1 -run 'TestReleasePackageKeys' ./internal/pkgsig/
-      - name: prepare release
+      - id: prep
+        name: prepare release
         env:
           RELEASE: ${{ steps.v.outputs.release }}
           VERSION: ${{ steps.v.outputs.version }}
@@ -100,6 +102,9 @@ jobs:
               --title "开发版 $GITHUB_REF_NAME（$VERSION）" \
               --notes "分支 $GITHUB_REF_NAME 的自动构建，提交 $GITHUB_SHA。仅用于演示与测试，每次推送都会被覆盖。"
           fi
+          rid=$(gh release view "$RELEASE" -R "$GITHUB_REPOSITORY" --json databaseId --jq .databaseId)
+          [[ -n "$rid" ]] || { echo "failed to resolve release databaseId for $RELEASE" >&2; exit 1; }
+          echo "release_id=$rid" >> "$GITHUB_OUTPUT"
 
   build:
     needs: meta
@@ -119,6 +124,7 @@ jobs:
       VERSION: ${{ needs.meta.outputs.version }}
       TAG: ${{ needs.meta.outputs.image_tag }}
       RELEASE: ${{ needs.meta.outputs.release }}
+      RELEASE_ID: ${{ needs.meta.outputs.release_id }}
       GOTAGS: ${{ needs.meta.outputs.gotags }}
       OUT: ${{ github.workspace }}/dist/release
       SYEDGE_PREFIX: ${{ inputs.prefix || '/home/atwasoft/syedge' }}
@@ -281,23 +287,6 @@ jobs:
           curl -fsS http://127.0.0.1:18600/ | grep -q '<div id="app">'
           kill $lpid
 
-      # 构建任务只把发布文件交给 publish 任务（工作流制品），不直接调用 Releases API：
-      # GitHub 托管的 arm64 runner 访问 api.github.com 时多次出现 TLS 错误（“unrecognized name”），重试 5 分钟仍会失败
-      - name: collect release assets
-        run: |
-          mkdir -p "$RUNNER_TEMP/assets"
-          for f in "$OUT"/*.tar.gz "$OUT"/*.zip "$OUT"/*.deb "$OUT"/*.rpm; do
-            [[ -f "$f" ]] && cp "$f" "$RUNNER_TEMP/assets/"
-          done
-          ls -l "$RUNNER_TEMP/assets"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: assets-${{ matrix.arch }}
-          path: ${{ runner.temp }}/assets/
-          if-no-files-found: error
-          retention-days: 3
-          compression-level: 0   # 已是压缩包
-
       - name: build and push images (${{ matrix.arch }})
         run: |
           trap 'echo "::error title=images::exit $? at: $BASH_COMMAND"' ERR
@@ -400,6 +389,48 @@ jobs:
             done
           fi
 
+      # 直接上传发布资产到 Release（不经 actions/upload-artifact，避免受账号级 Actions Artifact 存储配额限制）。
+      # 优先 gh release upload（支持 --clobber）；遇到 arm64 runner 访问 api.github.com 的 TLS 抖动时，
+      # 回退为 curl --ipv4 --http1.1 直传 uploads.github.com（利用 meta 产出的 RELEASE_ID）。
+      - name: upload release assets (${{ matrix.arch }})
+        run: |
+          mkdir -p "$RUNNER_TEMP/assets"
+          for f in "$OUT"/*.tar.gz "$OUT"/*.zip "$OUT"/*.deb "$OUT"/*.rpm; do
+            [[ -f "$f" ]] && cp "$f" "$RUNNER_TEMP/assets/"
+          done
+          cd "$RUNNER_TEMP/assets"
+          ls -l
+          sha256sum -- * > "SHA256SUMS.${{ matrix.arch }}"
+          upload_asset() {
+            local f="$1" name code
+            name=$(basename "$f")
+            for try in 1 2 3 4 5; do
+              if err=$(gh release upload "$RELEASE" -R "$GITHUB_REPOSITORY" --clobber "$f" 2>&1); then
+                echo "uploaded $name"
+                return 0
+              fi
+              echo "::warning title=upload $name (gh try $try)::${err//$'\n'/ }"
+              if [[ -n "${RELEASE_ID:-}" ]]; then
+                code=$(curl -sS --ipv4 --http1.1 -o /tmp/up.out -w '%{http_code}' \
+                  -H "Authorization: Bearer $GH_TOKEN" \
+                  -H "Accept: application/vnd.github+json" \
+                  -H "Content-Type: application/octet-stream" \
+                  --data-binary "@$f" \
+                  "https://uploads.github.com/repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID/assets?name=$name" || echo "000")
+                if [[ "$code" == "201" ]]; then
+                  echo "uploaded $name (curl fallback)"
+                  return 0
+                fi
+                echo "::warning title=upload $name (curl try $try, HTTP $code)::$(tr '\n' ' ' </tmp/up.out | cut -c1-200)"
+              fi
+              [[ $try == 5 ]] && { echo "::error title=upload::$name failed after 5 attempts"; return 1; }
+              sleep $((try * 10))
+            done
+          }
+          for f in *; do
+            upload_asset "$f"
+          done
+
   publish:
     needs: [meta, build]
     runs-on: ubuntu-24.04
@@ -420,23 +451,32 @@ jobs:
             docker buildx imagetools create "${tags[@]}" "$REGISTRY/$name:$TAG-amd64" "$REGISTRY/$name:$TAG-arm64"
             docker buildx imagetools inspect "$REGISTRY/$name:$TAG" | grep -E 'Platform:' | sort -u
           done
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: assets-*
-          merge-multiple: true
-          path: ${{ runner.temp }}/assets
-      - name: upload assets, checksums and publish release
+      - name: publish checksums and release
         run: |
-          cd "$RUNNER_TEMP/assets"
-          ls -l
-          sha256sum -- * | tee SHA256SUMS
-          for f in *; do
+          mkdir -p "$RUNNER_TEMP/sums"
+          cd "$RUNNER_TEMP/sums"
+          for arch in amd64 arm64; do
             for try in 1 2 3 4 5; do
-              if err=$(gh release upload "$RELEASE" -R "$GITHUB_REPOSITORY" --clobber "$f" 2>&1); then echo "uploaded $f"; break; fi
-              echo "::warning title=upload $f try $try::${err//$'\n'/ }"
-              [[ $try == 5 ]] && { echo "::error title=upload::$f: ${err//$'\n'/ }"; exit 1; }
+              if err=$(gh release download "$RELEASE" -R "$GITHUB_REPOSITORY" -p "SHA256SUMS.$arch" --clobber 2>&1); then
+                break
+              fi
+              echo "::warning title=download SHA256SUMS.$arch try $try::${err//$'\n'/ }"
+              [[ $try == 5 ]] && { echo "::error title=download::SHA256SUMS.$arch: ${err//$'\n'/ }"; exit 1; }
               sleep $((try * 10))
             done
+          done
+          LC_ALL=C sort -k2 SHA256SUMS.amd64 SHA256SUMS.arm64 | tee SHA256SUMS
+          for try in 1 2 3 4 5; do
+            if err=$(gh release upload "$RELEASE" -R "$GITHUB_REPOSITORY" --clobber SHA256SUMS 2>&1); then
+              echo "uploaded SHA256SUMS"
+              break
+            fi
+            echo "::warning title=upload SHA256SUMS try $try::${err//$'\n'/ }"
+            [[ $try == 5 ]] && { echo "::error title=upload::SHA256SUMS: ${err//$'\n'/ }"; exit 1; }
+            sleep $((try * 10))
+          done
+          for arch in amd64 arm64; do
+            gh release delete-asset "$RELEASE" -R "$GITHUB_REPOSITORY" "SHA256SUMS.$arch" -y || true
           done
           if [[ "$GITHUB_REF_TYPE" == tag ]]; then
             gh release edit "$RELEASE" -R "$GITHUB_REPOSITORY" --draft=false --latest=${{ needs.meta.outputs.stable }} \
