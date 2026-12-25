@@ -37,13 +37,15 @@ docker pull ghcr.io/xiaoguan521/edgetraffic-os/node-gm-lua:<版本>   # 国密�
 
 不注册控制台，镜像里的 agent 就不会启动，只运行数据面。目录映射、启动、校验与 reload 的完整步骤见仓库
 `deploy/docker-compose.standalone.example.yml`：宿主机 `./conf` 挂到 `<安装目录>/conf`、`./logs` 挂到 `<安装目录>/logs`，
-首次启动自动写入基线配置，之后在 `./conf/current/` 下编辑，用 `syedge -p <安装目录> -t` 校验、`-s reload` 生效，不要 `docker restart`。
+首次启动自动写入基线配置，之后在 `./conf/current/` 下编辑，直接以默认 `root` 执行 `docker compose exec syedge syedge -t` 校验、
+`syedge -s reload`（或 `docker compose kill -s HUP syedge`）生效，不要 `docker restart`。
 `<安装目录>` 是镜像编译时的前缀，正式发布镜像为 `/home/atwasoft/syedge`。
+镜像默认采用 `SYEDGE_RUN_MODE=root-master`（与官方 nginx 容器一致：master 为 `root`、worker 默认 `syedge`，可在 `syedge.conf` 中写 `user root;` 调整，不改写宿主机 `./conf` 属主）；需要严格非 root 主进程或兼容旧版 `-u syedge` 脚本时，可设置 `SYEDGE_RUN_MODE=nonroot`。
 
 **接入控制台**：同一个镜像，在控制台“节点”页“添加节点”生成注册命令，在容器内执行；配置、证书、Lua 随后由控制台发布。
 
 **Lua 独立模式**（`node-lua` / `node-gm-lua`；节点不能已接入控制台）：
-`docker compose exec syedge bash /usr/local/share/syedge-lua/install.sh --standalone`，再 `-s reload`。
+`docker compose exec syedge bash /usr/local/share/syedge-lua/install.sh --standalone`，再 `docker compose exec syedge syedge -s reload`。
 自己的 Lua 文件放宿主机 `./lualib/`（挂到 `<安装目录>/lualib`）。停用用 `--standalone-disable`。
 
 ### 交付客户：边缘节点首次安装（装在每台 syedge 服务器上，四种方式任选一种）

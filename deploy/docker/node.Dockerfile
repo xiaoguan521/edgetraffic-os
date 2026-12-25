@@ -4,10 +4,11 @@
 FROM ubuntu:22.04
 ARG SYEDGE_PREFIX=/opt/syedge
 ENV SYEDGE_PREFIX=${SYEDGE_PREFIX} \
+    SYEDGE_RUN_MODE=root-master \
     TZ=Asia/Shanghai
 RUN DEBIAN_FRONTEND=noninteractive apt-get update && \
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends libpcre2-8-0 libssl3 zlib1g sudo \
-      ca-certificates curl procps tzdata && \
+      ca-certificates curl procps libcap2-bin tzdata && \
     ln -snf /usr/share/zoneinfo/Asia/Shanghai /etc/localtime && echo Asia/Shanghai > /etc/timezone && \
     rm -rf /var/lib/apt/lists/*
 RUN groupadd -r syedge && useradd -r -g syedge -s /usr/sbin/nologin syedge \
@@ -16,7 +17,9 @@ COPY node/rootfs${SYEDGE_PREFIX} ${SYEDGE_PREFIX}
 COPY node/rootfs/usr/bin/syedge-agent /usr/bin/syedge-agent
 COPY node/rootfs/usr/libexec/syedge/syedge-wrapper /usr/libexec/syedge/syedge-wrapper
 COPY node/rootfs/etc/sudoers.d/syedge-agent /etc/sudoers.d/syedge-agent
-RUN chmod 0440 /etc/sudoers.d/syedge-agent && \
+RUN chown root:syedge /usr/libexec/syedge/syedge-wrapper && chmod 0750 /usr/libexec/syedge/syedge-wrapper && \
+ setcap cap_net_bind_service=ip /usr/libexec/syedge/syedge-wrapper && \
+ chmod 0440 /etc/sudoers.d/syedge-agent && \
  (visudo -c || (sed -i '/^Defaults:[^[:space:]]* !requiretty$/d' /etc/sudoers.d/syedge-agent && visudo -c)) && \
  ln -s ${SYEDGE_PREFIX}/sbin/syedge /usr/sbin/syedge \
  && ${SYEDGE_PREFIX}/sbin/syedge -v

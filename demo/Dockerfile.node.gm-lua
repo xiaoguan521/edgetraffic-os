@@ -25,6 +25,7 @@ RUN CGO_ENABLED=0 go build -mod=vendor -trimpath \
 
 FROM ubuntu:24.04
 ENV DEBIAN_FRONTEND=noninteractive \
+    SYEDGE_RUN_MODE=root-master \
     TZ=Asia/Shanghai
 RUN apt-get update && apt-get install -y --no-install-recommends \
       libpcre2-8-0 libssl3t64 zlib1g sudo ca-certificates curl procps libcap2-bin tzdata \

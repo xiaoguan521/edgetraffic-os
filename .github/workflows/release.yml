@@ -333,6 +333,32 @@ jobs:
               done
               docker logs "$node_container"
               [[ "$ready" == 1 ]] || { echo 'node image failed to start through its entrypoint' >&2; exit 1; }
+              # 默认 root-master 冒烟：master 为 root、worker 为 syedge，root 直接 -t / -s reload 与 HUP 均成功
+              docker exec "$node_container" test -f /etc/syedge/root-master
+              docker exec "$node_container" test -L /usr/sbin/syedge
+              docker exec "$node_container" ps -eo user=,args= | grep -qE '^root[[:space:]]+.*master process'
+              docker exec "$node_container" ps -eo user=,args= | grep -qE '^syedge[[:space:]]+.*worker process'
+              docker exec "$node_container" syedge -t
+              docker exec "$node_container" syedge -s reload
+              docker exec "$node_container" "$SYEDGE_PREFIX/sbin/syedge" -s reload
+              docker kill -s HUP "$node_container" >/dev/null
+              sleep 1
+              docker exec "$node_container" ps -eo user=,args= | grep -qE '^root[[:space:]]+.*master process'
+              docker stop -t 15 "$node_container" >/dev/null
+              docker rm "$node_container" >/dev/null
+              # 可选 nonroot 回归冒烟：master 与 worker 均为 syedge，无 root-master 标记
+              node_container=$(docker run -d -e SYEDGE_RUN_MODE=nonroot "$ref")
+              ready=0
+              for i in $(seq 1 30); do
+                if docker logs "$node_container" 2>&1 | grep -q 'syedge started:'; then ready=1; break; fi
+                [[ $(docker inspect -f '{{.State.Running}}' "$node_container") == true ]] || break
+                sleep 1
+              done
+              [[ "$ready" == 1 ]] || { docker logs "$node_container"; echo 'node image failed in nonroot mode' >&2; exit 1; }
+              docker exec "$node_container" test ! -e /etc/syedge/root-master
+              docker exec "$node_container" ps -eo user=,args= | grep -qE '^syedge[[:space:]]+.*master process'
+              docker exec "$node_container" syedge -t
+              docker exec "$node_container" syedge -s reload
               docker stop -t 15 "$node_container" >/dev/null
               docker rm "$node_container" >/dev/null
               trap - EXIT

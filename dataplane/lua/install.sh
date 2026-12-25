@@ -258,9 +258,15 @@ base=standard
 
 M="$ROOT/modules"
 mkdir -p "$M"
-# 模块目录本身交给数据面用户：wrapper（以 syedge 运行，运行时不使用 root）热升级时在这里安装新版本并切换软链；
-# 已安装的模块文件仍由 root 拥有
-[[ -n "${SYEDGE_ROOT:-}" ]] || { id syedge >/dev/null 2>&1 && chown syedge:syedge "$M"; }
+# 模块目录本身在非 root 模式下交给数据面用户（wrapper 热升级时切换软链）；
+# root-master 模式下保持 root:root，防止 worker 篡改动态模块；已安装的模块文件始终归 root 所有
+if [[ -z "${SYEDGE_ROOT:-}" ]]; then
+  if [[ -f /etc/syedge/root-master ]]; then
+    chown root:root "$M"
+  elif id syedge >/dev/null 2>&1; then
+    chown syedge:syedge "$M"
+  fi
+fi
 dest="$M/lua-$pkg"; tmp="$M/.lua-$pkg.tmp"
 rm -rf "$tmp"; mkdir -p "$tmp"
 install -m 0644 "$HERE/addon/$base/ndk_http_module.so" "$HERE/addon/$base/ngx_http_lua_module.so" "$tmp/"

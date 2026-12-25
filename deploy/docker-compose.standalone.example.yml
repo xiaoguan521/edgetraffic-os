@@ -15,14 +15,15 @@
 # 首次启动：目录为空时自动写入基线配置（conf/current -> releases/r000000，未匹配域名直接断开）。
 #
 # ── 3. 第一次使用 ────────────────────────────────────────────────────────────────────────────────────
-#   export ETOS_TAG=0.5.0
+#   export ETOS_TAG=0.6.0
 #   docker compose -f docker-compose.standalone.example.yml up -d
 #   mkdir -p conf/current/conf.d                 # 站点配置目录，首次需要自己建（主配置已 include conf.d/*.conf）
 #   docker compose exec -T syedge cat /home/atwasoft/syedge/share/defaults/standalone-example.conf > conf/current/conf.d/www.conf
-#   vi conf/current/conf.d/www.conf              # 改域名与后端（Linux 宿主机上文件属 root，用 sudo 编辑）
-#   docker compose exec -u syedge syedge /home/atwasoft/syedge/sbin/syedge -p /home/atwasoft/syedge -t
-#   docker compose exec -u syedge syedge /home/atwasoft/syedge/sbin/syedge -p /home/atwasoft/syedge -s reload
-# 之后改配置都是：编辑 -> -t 校验 -> -s reload。生效配置只用 reload，不要 docker restart。
+#   vi conf/current/conf.d/www.conf              # 改域名与后端
+#   docker compose exec syedge syedge -t
+#   docker compose exec syedge syedge -s reload
+# 之后改配置都是：编辑 -> -t 校验 -> -s reload（或 docker compose kill -s HUP syedge）。生效配置只用 reload，不要 docker restart。
+# 也支持直接调用绝对路径：docker compose exec syedge /home/atwasoft/syedge/sbin/syedge -t / -s reload。
 name: syedge
 
 services:
@@ -36,6 +37,7 @@ services:
       - "443:443"                       # 站点还监听别的端口就在这里加
     volumes:
       # 配置：整个版本目录（syedge.conf、conf.d/、证书、Lua 脚本都在 conf/current 下）。
+      # 默认 root-master 模式下独立运行不会改写宿主机 ./conf 属主（支持 :ro 只读挂载与 0600 root:root 私钥）。
       - ./conf:/home/atwasoft/syedge/conf
       # 日志：error.log、access.json（宿主机可直接查看、交给日志采集）。
       - ./logs:/home/atwasoft/syedge/logs
@@ -53,12 +55,16 @@ services:
       timeout: 5s
       retries: 3
       start_period: 15s
-    # 镜像默认使用 Asia/Shanghai（UTC+8）且自动按日轮转日志（不依赖宿主机 logrotate）。
-    # 可通过 environment 调整时区与日志轮转参数：
+    # 运行模式与日志轮转环境变量（均有合理默认值，按需取消注释调整）：
+    #   SYEDGE_RUN_MODE:   root-master（默认，与传统 Web 服务器容器一致：master 以 root 运行，worker 默认 syedge，
+    #                      支持在 syedge.conf 顶部自行写 user root; 放开 worker 权限，运维直接 root 执行 -t / -s reload）
+    #                    | nonroot（严格非 root 主进程模式，兼容旧版 -u syedge 自动化脚本）
+    #   TZ:                Asia/Shanghai（默认 UTC+8）
     #   SYEDGE_LOG_ROTATE: daily（默认，按日+大小）| size（仅按大小）| off（关闭，交给宿主机 logrotate）
     #   SYEDGE_LOG_KEEP:   14（默认，每个日志文件保留的 .gz 归档份数；0 表示不清理）
     #   SYEDGE_LOG_MAX_MB: 256（默认，单文件超过该 MiB 当天也轮转；0 表示不限）
     # environment:
+    #   SYEDGE_RUN_MODE: root-master
     #   TZ: Asia/Shanghai
     #   SYEDGE_LOG_ROTATE: daily
     #   SYEDGE_LOG_KEEP: "14"
@@ -66,30 +72,31 @@ services:
 
 # ---------------------------------------------------------------------------
 # 目录对应（宿主机 -> 配置里写的路径；include 一律用相对路径，文件路径写绝对路径）
-#   ./conf/current/syedge.conf          主配置
+#   ./conf/current/syedge.conf          主配置（如需 worker 也以 root 读写 0600 静态文件或特殊路径，可在首行加 user root;）
 #   ./conf/current/conf.d/*.conf        你的站点配置
 #   ./conf/current/ssl/<域名>.crt|.key   证书：目录自己建，配置里写
 #                                       ssl_certificate     /home/atwasoft/syedge/conf/current/ssl/www.crt;
 #                                       ssl_certificate_key /home/atwasoft/syedge/conf/current/ssl/www.key;
-#                                       私钥放进去后在容器内保证 syedge 可读：
-#                                       docker compose exec syedge chgrp syedge /home/atwasoft/syedge/conf/current/ssl/www.key
-#   ./logs/                             日志，对应 P/logs（error.log、access.json）
+#                                       （默认 root-master 模式下 master 可直接读取 0600 root:root 私钥，无需额外 chgrp）
+#   ./logs/                             日志，对应 P/logs（error.log、access.json；已自动授 syedge 组写，支持动态变量日志与 Lua 写日志）
 # 注意：conf/current 是指向 releases/r000000 的相对软链，文件实际在 ./conf/releases/r000000/ 下；
 #       在宿主机编辑 ./conf/current/... 即可。不要删除或替换 ./conf/current 这个软链本身。
 #
 # Lua / 国密：换 image 为 node-lua（标准版 + Lua）或 node-gm-lua（国密版 + Lua）。
 #   启用独立模式 Lua（配置已挂载持久化，只做一次；节点不能已接入控制台）：
 #     docker compose exec syedge bash /usr/local/share/syedge-lua/install.sh --standalone
-#     docker compose exec -u syedge syedge /home/atwasoft/syedge/sbin/syedge -p /home/atwasoft/syedge -s reload
+#     docker compose exec syedge syedge -s reload
 #   自己的 Lua 文件放宿主机 ./lualib/（取消上面 volumes 里 ./lualib 一行的注释），配置里 require("hello") 加载 ./lualib/hello.lua；
 #   Lua 指令写在 conf.d 的站点配置里，校验通过后 reload。停用：先删站点里的 Lua 指令，再
 #     docker compose exec syedge bash /usr/local/share/syedge-lua/install.sh --standalone-disable
 #   国密证书与指令见仓库 docs/gm.md，Lua 用法见 docs/lua.md。
 #
 # 升级：保留 ./conf ./logs ./agent，把 ETOS_TAG 改成新版本，docker compose pull && docker compose up -d；配置与节点身份不变。
+#   若旧版脚本写死了 docker compose exec -u syedge ... -s reload，升级后请去掉 -u syedge（或临时设置 SYEDGE_RUN_MODE=nonroot 过渡）。
 #
 # 后续接入控制台管理（确保上面已挂载 ./agent 卷）：
 #   1. 在控制台“节点”页点击“接管独立节点”并切换运行环境为“Docker 容器”，先将节点组设为“观察接入”或“兼容配置”。
+#      注意：默认 root-master 模式下若使用“兼容配置（legacy）”包，提交时需勾选允许 root master；也可将容器切为 SYEDGE_RUN_MODE=nonroot。
 #   2. 容器内自检实例档案与 Lua 情况：
 #        docker compose exec syedge syedge-agent preflight
 #   3. 执行控制台生成的注册命令（不需要 systemctl，entrypoint 会自动拉起 agent）：
