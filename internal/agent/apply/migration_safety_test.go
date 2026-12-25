@@ -212,3 +212,31 @@ func TestBundlePermissionsProtectNativeAndKeepManagedReadable(t *testing.T) {
 		}
 	}
 }
+
+func TestRootModeRejectsLegacyBeforeWrapperTest(t *testing.T) {
+	dir := t.TempDir()
+	a := &Applier{C: Config{RootMaster: true, ConfRoot: dir, LockFile: filepath.Join(dir, "lock"), Wrapper: []string{"false"}}}
+	b := render.Repack("r000001", map[string][]byte{
+		brand.ConfName():          []byte("events {}"),
+		configbundle.LegacyMarker: []byte("{}"),
+	})
+	data, err := b.TarGz()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r := a.Apply(context.Background(), b.Revision, "", data, b.Manifest.Digest, nil); r.Status != Rejected {
+		t.Fatalf("unapproved root configuration reached wrapper: %+v", r)
+	}
+	if err := b.WriteDir(filepath.Join(dir, "releases", b.Revision)); err != nil {
+		t.Fatal(err)
+	}
+	if r := a.Rollback(context.Background(), b.Revision, nil, b.Manifest.Digest); r.Status != Rejected {
+		t.Fatalf("unapproved root rollback reached wrapper: %+v", r)
+	}
+	if err := os.Symlink(filepath.Join("releases", b.Revision), filepath.Join(dir, "current")); err != nil {
+		t.Fatal(err)
+	}
+	if r := a.Restore(context.Background(), b.Revision, data, b.Manifest.Digest, nil); r.Status != Rejected {
+		t.Fatalf("unapproved root restore reached wrapper: %+v", r)
+	}
+}

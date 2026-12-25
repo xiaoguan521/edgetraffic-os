@@ -25,7 +25,8 @@ RUN CGO_ENABLED=0 go build -mod=vendor -trimpath \
 
 FROM ubuntu:24.04
 ENV DEBIAN_FRONTEND=noninteractive \
-    SYEDGE_RUN_MODE=root-master \
+    SYEDGE_RUN_MODE=nonroot \
+    SYEDGE_MACHINE_ID_FILE=/opt/syedge/agent/machine-id \
     TZ=Asia/Shanghai
 RUN apt-get update && apt-get install -y --no-install-recommends \
       libpcre2-8-0 libssl3t64 zlib1g sudo ca-certificates curl procps libcap2-bin tzdata \
@@ -36,8 +37,7 @@ RUN groupadd -r syedge && useradd -r -g syedge -s /usr/sbin/nologin syedge \
 
 COPY --from=syedge-lua-build /out/base/syedge-*-gmssl-*.tar.gz /tmp/
 RUN tar -C / -xzf /tmp/syedge-*-gmssl-*.tar.gz \
- && rm -f /tmp/syedge-*-gmssl-*.tar.gz \
- && ln -s /opt/syedge/sbin/syedge /usr/sbin/syedge
+ && rm -f /tmp/syedge-*-gmssl-*.tar.gz
 
 COPY --from=syedge-lua-build /out/syedge-lua-*.tar.gz /tmp/
 RUN mkdir -p /tmp/syedge-lua \
@@ -56,5 +56,6 @@ RUN chmod 0440 /etc/sudoers.d/syedge-agent && \
 COPY demo/node/entrypoint.sh /usr/local/bin/entrypoint.sh
 COPY demo/node/systemctl /usr/local/bin/systemctl
 RUN chmod 0755 /usr/local/bin/entrypoint.sh /usr/local/bin/systemctl
+RUN /usr/local/bin/entrypoint.sh --init-image
 EXPOSE 80 443
 ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]

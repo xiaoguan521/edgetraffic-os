@@ -83,6 +83,18 @@ func main() {
 		}
 		return
 	}
+	// 容器启动和本地运维专用，只核对当前文件和已保存的批准记录。
+	if cmd == "check-root-config" {
+		if len(args) != 2 {
+			fmt.Fprintln(os.Stderr, "usage: "+brand.Agent()+" check-root-config <config-file> <state-dir>")
+			os.Exit(2)
+		}
+		if err := conn.New(conn.Config{StateDir: args[1]}, slog.Default()).CheckRootConfig(args[0]); err != nil {
+			fmt.Fprintln(os.Stderr, "refusing root configuration:", err)
+			os.Exit(1)
+		}
+		return
+	}
 	if cmd == "package-defaults" { // 打包时使用：写入初始版本与独立模式文件
 		if len(args) != 2 || args[0] != "-out" {
 			fmt.Fprintln(os.Stderr, "usage: "+brand.Agent()+" package-defaults -out <安装根目录的暂存目录>")
@@ -118,14 +130,15 @@ func main() {
 	if o.confRoot == "" {
 		o.confRoot = lay.ConfRoot()
 	}
+	rootMaster := !userMode && layout.RootMasterAt("/")
 	if o.wrapper == "" {
-		o.wrapper = defaultWrapper(lay, userMode, !userMode && layout.RootMasterAt("/"))
+		o.wrapper = defaultWrapper(lay, userMode, rootMaster)
 	}
 	cfg := conn.Config{
 		Server: o.server, StateDir: o.stateDir, DataplaneBin: lay.Bin(), Modules: lay.Modules(),
 		StatusURL: lay.StatusURL(prof.Status()), VersionURL: lay.VersionURL(prof.Status()), AccessLog: lay.AccessLog(), Profile: prof,
 		Apply: apply.Config{
-			ConfRoot: o.confRoot, Prefix: lay.Prefix(), PidFile: lay.PidFile(), ErrorLog: lay.ErrorLog(),
+			RootMaster: rootMaster, ConfRoot: o.confRoot, Prefix: lay.Prefix(), PidFile: lay.PidFile(), ErrorLog: lay.ErrorLog(),
 			LockFile: lay.AgentLock(), Wrapper: strings.Fields(o.wrapper),
 			HTTPPort: prof.HTTP(), HTTPSPort: prof.HTTPS(),
 		},

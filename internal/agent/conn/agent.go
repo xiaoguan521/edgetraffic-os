@@ -93,7 +93,9 @@ func New(c Config, log *slog.Logger) *Agent {
 	if c.Heartbeat == 0 {
 		c.Heartbeat = 15 * time.Second
 	}
-	return &Agent{C: c, applier: &apply.Applier{C: c.Apply}, log: log, exit: os.Exit}
+	a := &Agent{C: c, log: log, exit: os.Exit}
+	a.applier = &apply.Applier{C: c.Apply, ApprovedLookup: a.approvedLookup}
+	return a
 }
 
 func (a *Agent) path(n string) string { return filepath.Join(a.C.StateDir, n) }
@@ -254,14 +256,23 @@ func (a *Agent) writeAtomic(name string, b []byte) error {
 
 func fp(der []byte) string { s := sha256.Sum256(der); return hex.EncodeToString(s[:]) }
 
-func machineFingerprint() string { return fingerprintOf("/etc/machine-id") }
+func machineFingerprint() string {
+	// Docker exec 注册和常驻 agent 都读取持久卷，不依赖 /etc 是否可写。
+	if file := os.Getenv(brand.Env("MACHINE_ID_FILE")); file != "" {
+		return fingerprintOf(file)
+	}
+	return fingerprintOf("/etc/machine-id")
+}
 
 // fingerprintOf 返回机器 ID 的 sha256；文件缺失或为空时返回空串（未知主机）：容器镜像常常没有机器 ID，
 // 若对空内容取哈希，所有这样的机器得到同一个指纹，控制台会把不同主机当成同一台而拒绝注册（HOST_CONFLICT）。
 func fingerprintOf(path string) string {
 	b, _ := os.ReadFile(path)
 	b = bytes.TrimSpace(b)
-	if len(b) == 0 {
+	if len(b) != 32 || string(b) == "00000000000000000000000000000000" {
+		return ""
+	}
+	if _, err := hex.DecodeString(string(b)); err != nil {
 		return ""
 	}
 	return fp(b)
@@ -535,6 +546,20 @@ func (a *Agent) handle(ctx context.Context, client agentv1.AgentGatewayClient, m
 		reply(agentv1.CommandResult_REJECTED, "signature check failed: "+err.Error(), "")
 		return
 	}
+	// 这些指令直接读取本地文件，没有随指令下发新的已签名配置包。
+	if a.C.Apply.RootMaster {
+		var err error
+		switch {
+		case m.GetProbe() != nil:
+			err = a.applier.CheckRootRevision(m.GetProbe().RevisionId)
+		case m.GetSignal() != nil, m.GetUpgrade() != nil && m.GetUpgrade().Action == agentv1.UpgradeDataplane_START:
+			err = a.CheckRootConfig(filepath.Join(a.C.Apply.ConfRoot, "current", brand.ConfName()))
+		}
+		if err != nil {
+			reply(agentv1.CommandResult_REJECTED, "root configuration check failed: "+err.Error(), "")
+			return
+		}
+	}
 	switch b := m.Body.(type) {
 	case *agentv1.ServerMessage_License:
 		a.mu.Lock()
@@ -773,12 +798,21 @@ func (a *Agent) sameAsApproved(rev string, bundle []byte) bool {
 	return cm.Digest != "" && nm.Digest == cm.Digest
 }
 
+// CheckRootConfig validates an existing revision without recording first-seen trust.
+func (a *Agent) CheckRootConfig(file string) error {
+	return a.applier.CheckRootConfig(file)
+}
+
 // recordCurrentApproved 在连接时为当前版本补记批准摘要：只在该版本还没有记录时才写（首次信任，
 // 兼容尚无 approved.json 的旧节点）。已有记录时绝不覆盖——本地目录与清单可以被一并改成自洽的内容，
 // 用它的摘要去覆盖，会让之后的漂移恢复与授权过期时的回退把被篡改的内容当成已批准。
 func (a *Agent) recordCurrentApproved() {
 	cur := a.applier.Current()
 	if cur == "" || a.approvedDigest(cur) != "" {
+		return
+	}
+	// 兼容包只能在控制台批准并成功发布后记录，不能在重连时补签。
+	if _, err := os.Lstat(filepath.Join(a.C.Apply.ConfRoot, "current", configbundle.LegacyMarker)); !errors.Is(err, os.ErrNotExist) {
 		return
 	}
 	if d, err := a.applier.TreeDigest(); err == nil && !strings.HasPrefix(d, "drifted") {
@@ -789,16 +823,27 @@ func (a *Agent) recordCurrentApproved() {
 // readApproved 读取 approved.json。文件不存在（旧版 agent 或尚无记录）返回空表；
 // 文件存在但读不出或不是合法 JSON 返回错误——两者不能混为一谈，否则损坏的记录会让回滚退回只核对自洽性的旧节点路径。
 func (a *Agent) readApproved() (map[string]string, error) {
-	b, err := os.ReadFile(a.path("approved.json"))
+	path := a.path("approved.json")
+	info, err := os.Lstat(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return map[string]string{}, nil
 	}
 	if err != nil {
 		return nil, err
 	}
+	if !info.Mode().IsRegular() {
+		return nil, errors.New("expected a regular approved.json")
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
 	m := map[string]string{}
 	if err := json.Unmarshal(b, &m); err != nil {
 		return nil, err
+	}
+	if m == nil {
+		return nil, errors.New("approved.json must contain a revision map")
 	}
 	return m, nil
 }

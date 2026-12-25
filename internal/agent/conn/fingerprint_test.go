@@ -26,3 +26,20 @@ func TestMachineFingerprintEmpty(t *testing.T) {
 		t.Errorf("missing file: %q", got)
 	}
 }
+
+func TestContainerMachineFingerprint(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "machine-id")
+	t.Setenv("SYEDGE_MACHINE_ID_FILE", p)
+	for _, tc := range []struct{ id, want string }{
+		{"00000000000000000000000000000000", ""},
+		{"uninitialized", ""},
+		{"0123456789abcdef0123456789abcdef", fp([]byte("0123456789abcdef0123456789abcdef"))},
+	} {
+		if err := os.WriteFile(p, []byte(tc.id+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if got := machineFingerprint(); got != tc.want {
+			t.Fatalf("machine fingerprint got %q, want %q", got, tc.want)
+		}
+	}
+}

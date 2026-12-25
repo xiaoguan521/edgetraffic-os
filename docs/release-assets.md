@@ -17,7 +17,7 @@
 
 ### 交付客户：节点镜像（Docker，不是 Release 里的文件，用 `docker pull` 下载）
 
-镜像在 `ghcr.io/xiaoguan521/edgetraffic-os/` 下，同一个标签自动选择 amd64 / arm64。`<版本>` 如 `0.5.0`。
+镜像在 `ghcr.io/xiaoguan521/edgetraffic-os/` 下，同一个标签自动选择 amd64 / arm64。`<版本>` 如 `0.6.1`。
 
 | 镜像 | 内容 | 适用 |
 |---|---|---|
@@ -35,14 +35,24 @@ docker pull ghcr.io/xiaoguan521/edgetraffic-os/node-lua:<版本>      # 标准�
 docker pull ghcr.io/xiaoguan521/edgetraffic-os/node-gm-lua:<版本>   # 国密版 + Lua
 ```
 
-不注册控制台，镜像里的 agent 就不会启动，只运行数据面。目录映射、启动、校验与 reload 的完整步骤见仓库
-`deploy/docker-compose.standalone.example.yml`：宿主机 `./conf` 挂到 `<安装目录>/conf`、`./logs` 挂到 `<安装目录>/logs`，
-首次启动自动写入基线配置，之后在 `./conf/current/` 下编辑，直接以默认 `root` 执行 `docker compose exec syedge syedge -t` 校验、
-`syedge -s reload`（或 `docker compose kill -s HUP syedge`）生效，不要 `docker restart`。
-`<安装目录>` 是镜像编译时的前缀，正式发布镜像为 `/home/atwasoft/syedge`。
-镜像默认采用 `SYEDGE_RUN_MODE=root-master`（与官方 nginx 容器一致：master 为 `root`、worker 默认 `syedge`，可在 `syedge.conf` 中写 `user root;` 调整，不改写宿主机 `./conf` 属主）；需要严格非 root 主进程或兼容旧版 `-u syedge` 脚本时，可设置 `SYEDGE_RUN_MODE=nonroot`。
+将 [独立部署示例](../deploy/docker-compose.standalone.example.yml) 保存为部署目录下的 `compose.yaml`。正式镜像的安装目录为 `/home/atwasoft/syedge`。
+挂载 `./conf`、`./logs` 和 `./agent` 到安装目录下的同名目录。每台节点独用一个 `./agent` 卷，升级和重建时保留机器标识、注册凭据和批准记录。
 
-**接入控制台**：同一个镜像，在控制台“节点”页“添加节点”生成注册命令，在容器内执行；配置、证书、Lua 随后由控制台发布。
+首次启动需要可写的配置卷来生成基线。编辑 `./conf/current/` 后，执行 `docker compose exec syedge syedge -t` 校验，再执行 `docker compose exec syedge syedge -s reload` 或 `docker compose kill -s HUP syedge` 热加载。使用 PATH 中的 `syedge` 入口，以便自动准备日志和缓存目录。动态日志可用 `access_log logs/sites/$host.log;`，变量放在文件名里。若目录名中含变量，需另行创建对应目录并给工作进程写权限。
+
+**容器运行身份**
+
+独立版 Compose 模板显式使用 `SYEDGE_RUN_MODE=root-master`。运维人员可以直接用 root 启动、校验、重载并读取 `0600 root:root` 私钥。worker 仍以 `syedge` 运行，静态文件、Lua 和按请求写入的日志需要给这个用户相应权限。升级前请复核现有配置中的 `user` 指令。
+
+- 自己维护的 Compose 文件若要沿用上述行为，在节点服务的 `environment` 中写入 `SYEDGE_RUN_MODE: root-master`。最初发布的 `0.6.1` 镜像默认使用 `root-master`。本次修订的通用镜像在未指定模式时使用 `nonroot`，避免旧托管节点升级时自动提权。目录准备、批准校验和只读挂载修复需要使用包含本次修改的镜像。
+- `nonroot` 由 root 入口准备目录，master 与 worker 均以 `syedge` 运行。可写配置卷会调整属组及组读权限，只读配置卷需预先允许 `syedge` 读取配置与证书。
+- `docker run --user syedge` 可用于独立运行。容器入口也以普通用户运行，跳过系统权限设置。使用自定义 UID 或挂载目录时，自行保证 `run`、`cache`、`logs`、`agent` 可写，配置可读，首次生成基线时 `conf` 也须可写。低端口需要容器环境允许该 UID 绑定。
+
+**接入控制台**
+
+在控制台“节点”页生成注册命令，在容器内执行。已有完整配置的只读卷可用于独立运行或观察接入。托管发布需要 `syedge-agent` 能写 `conf` 和 `conf/releases` 两级目录。Agent 意外退出时，入口会重试，数据面继续服务。
+
+在 `root-master` 模式下，控制台下发的版本需匹配 `agent/approved.json` 中的摘要。原生兼容包还需要在提交时声明允许 root master 并由另一名管理员批准。缺少批准或校验不通过时请使用 `nonroot` 并重新走审批发布流程。手工维护的独立基线 `r000000` 可直接编辑和重载。
 
 **Lua 独立模式**（`node-lua` / `node-gm-lua`；节点不能已接入控制台）：
 `docker compose exec syedge bash /usr/local/share/syedge-lua/install.sh --standalone`，再 `docker compose exec syedge syedge -s reload`。

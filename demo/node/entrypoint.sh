@@ -1,18 +1,7 @@
 #!/usr/bin/env bash
-# 边缘节点容器入口（单文件自包含）：
-#  1. 默认采用 root-master 模式（SYEDGE_RUN_MODE=root-master，与传统 Web 服务器容器一致）：
-#     - master 以 root 运行（可直接读取宿主机 0600 root:root 证书与配置，不强制降权）；
-#     - worker 默认按编译期 --user=syedge 降权为 syedge，也支持在 syedge.conf 中通过 user 指令自行调整；
-#     - /usr/sbin/syedge 保持指向原生二进制 $R/sbin/syedge 的软链，运维以 root 执行 syedge -t / -s reload 与直调 $R/sbin/syedge 行为一致；
-#     - 独立模式下不递归修改宿主机挂载 ./conf 属主（支持 :ro 只读挂载），仅自动创建缺失的日志/缓存父目录并确保 syedge 组可写；
-#     - 自动写入 /etc/syedge/root-master 并同步 7 行 sudoers 为 ALL=(root)，后续接入控制台时 agent 与 wrapper 开箱即用；
-#  2. 可选 SYEDGE_RUN_MODE=nonroot（严格非 root 模式，向后兼容）：
-#     - master 与 worker 均以 syedge（仅带 CAP_NET_BIND_SERVICE）运行，/usr/sbin/syedge 安装 --cli 包装脚本；
-#  3. 捕获 SIGHUP（docker compose kill -s HUP syedge）：准备目录并执行 -t 校验，通过后无中断热加载（-s reload）；
-#     捕获 SIGUSR1（docker compose kill -s USR1 syedge）：重新打开日志文件（-s reopen）；
-#     捕获 SIGTERM/SIGINT：优雅排空退出（-s quit）；
-#  4. 按 SYEDGE_LOG_ROTATE（默认 daily）后台自动轮转日志（SYEDGE_LOG_KEEP=14、SYEDGE_LOG_MAX_MB=256，设为 off 关闭）；
-#  5. 注册完成后自动授权 conf/agent 目录并以 syedge-agent 用户运行 agent（提权只经 sudo + syedge-wrapper）。
+# 通用镜像默认以 syedge 运行 master 和 worker。独立版 Compose 显式选择 root-master，
+# root 可直接校验和热加载配置，worker 仍以 syedge 运行。已发布配置须核对批准记录。
+# CLI、启动和 HUP 共用目录准备逻辑。Agent 独立重试，不影响数据面。
 set -euo pipefail
 
 R="${SYEDGE_PREFIX:-/opt/syedge}"
@@ -24,11 +13,13 @@ ROOT_MASTER_MARKER="$ETC_DIR/root-master"
 SUDOERS_FILE="${SYEDGE_SUDOERS_FILE:-/etc/sudoers.d/syedge-agent}"
 CLI_LINK="${SYEDGE_CLI_LINK:-/usr/sbin/syedge}"
 AGENT_RUN_DIR="${SYEDGE_AGENT_RUN_DIR:-/run/syedge-agent}"
-MACHINE_ID_FILE="${SYEDGE_MACHINE_ID_FILE:-/etc/machine-id}"
+STATE_DIR="$R/agent"
+MACHINE_ID_FILE="${SYEDGE_MACHINE_ID_FILE:-$STATE_DIR/machine-id}"
+CONF="$R/conf/current/syedge.conf"
 ENTRYPOINT_SELF="${SYEDGE_ENTRYPOINT_SELF:-/usr/local/bin/entrypoint.sh}"
 WRAPPER_BIN="${SYEDGE_WRAPPER_BIN:-/usr/libexec/syedge/syedge-wrapper}"
 
-RUN_MODE="$(printf '%s' "${SYEDGE_RUN_MODE:-root-master}" | tr '[:upper:]' '[:lower:]')"
+RUN_MODE="$(printf '%s' "${SYEDGE_RUN_MODE:-nonroot}" | tr '[:upper:]' '[:lower:]')"
 case "$RUN_MODE" in
   root-master|nonroot) ;;
   *)
@@ -47,7 +38,7 @@ is_safe_writable_dir() {
   [[ -n "$p" && "$p" == /* ]] || return 1
   [[ "$p" != *'$'* && "$p" != *$'\n'* && "$p" != *$'\r'* ]] || return 1
   case "$p" in
-    */../*|*/..|../*|..) return 1 ;;
+    */../*|*/..|*/./*|*/.) return 1 ;;
   esac
   while [[ "$p" != "/" && "$p" == */ ]]; do p="${p%/}"; done
   case "$p" in
@@ -56,9 +47,14 @@ is_safe_writable_dir() {
     /bin/*|/sbin/*|/lib/*|/lib64/*|/usr/*|/etc/*|/proc/*|/sys/*|/dev/*|/boot/*|/root/*)
       return 1 ;;
   esac
-  if [[ "$p" == "$R" || "$p" == "$R/conf" || "$p" == "$R/conf/"* || "$p" == "$R/agent" || "$p" == "$R/agent/"* || "$p" == "$R/sbin" || "$p" == "$R/sbin/"* || "$p" == "$R/modules" || "$p" == "$R/modules/"* || "$p" == "$R/share" || "$p" == "$R/share/"* ]]; then
-    return 1
-  fi
+  case "$p/" in
+    "$R/"|"$R/conf/"*|"$R/agent/"*|"$R/sbin/"*|"$R/modules/"*|"$R/versions/"*|"$R/share/"*|"$R/run/"*) return 1 ;;
+  esac
+  # 不对软链指向的配置、代码等路径递归修改权限。
+  while [[ -n "$p" && "$p" != / ]]; do
+    [[ ! -L "$p" ]] || return 1
+    p="${p%/*}"
+  done
   return 0
 }
 
@@ -83,9 +79,6 @@ ensure_writable_dir() {
   while [[ "$p" == *//* ]]; do p="${p//\/\//\/}"; done
   while [[ "$p" != "/" && "$p" == */ ]]; do p="${p%/}"; done
   is_safe_writable_dir "$p" || return 0
-  if [[ -L "$p" ]]; then
-    return 0
-  fi
   mkdir -p "$p" 2>/dev/null || return 0
   if [[ "$IS_ROOT" -eq 1 ]]; then
     if [[ "$RUN_MODE" == "nonroot" ]]; then
@@ -145,7 +138,7 @@ prepare_writable_dirs() {
   if [[ "$IS_ROOT" -eq 1 ]]; then
     if [[ "$RUN_MODE" == "nonroot" ]]; then
       chown -R syedge:syedge "$R/run" "$R/logs" "$R/cache" 2>/dev/null || true
-      if [[ -d "$R/conf" ]]; then
+      if [[ -d "$R/conf" && -w "$R/conf" ]]; then
         chgrp -R syedge "$R/conf" 2>/dev/null || true
         chmod -R g+rX "$R/conf" 2>/dev/null || true
       fi
@@ -169,50 +162,66 @@ prepare_writable_dirs() {
   fi
 }
 
-# --cli 入口：仅在 nonroot 模式下由 /usr/sbin/syedge 包装脚本调用，避免 root 执行 -t / -s reload 时污染目录属主
-if [[ "${1:-}" == "--cli" ]]; then
+check_config() {
+  if [[ "$IS_ROOT" -eq 1 && "$RUN_MODE" == root-master ]]; then
+    syedge-agent check-root-config "$1" "$STATE_DIR"
+  fi
+}
+
+# 两种运行模式都通过同一个 CLI 入口，绝不覆盖原生二进制。
+install_cli_wrapper() {
+  rm -f "$CLI_LINK"
+  cat > "$CLI_LINK" <<EOF
+#!/usr/bin/env bash
+exec "$ENTRYPOINT_SELF" --cli "\$@"
+EOF
+  chmod 0755 "$CLI_LINK"
+}
+
+# 镜像中预留 --user syedge 所需的目录，代码和系统目录保持 root 所有。
+if [[ "${1:-}" == --init-image ]]; then
+  install -d -o syedge -g syedge -m 0750 "$R"/{run,logs,cache,agent,conf,conf/releases}
+  install_cli_wrapper
+  exit 0
+fi
+
+if [[ "${1:-}" == --cli ]]; then
   shift
+  if [[ $# -eq 1 ]]; then
+    case "$1" in -v|-V|-h|-\?) exec "$BIN" "$@" ;; esac
+  fi
+  prefix="$R"
+  extra_conf=""
+  prev=""
   for arg in "$@"; do
-    case "$arg" in
-      -v|-V|-h|-\?) exec "$BIN" "$@" ;;
+    case "$prev" in
+      -c) extra_conf="$arg" ;;
+      -p) prefix="$arg" ;;
+      -e|-g|-s) ;;
+      *)
+        case "$arg" in
+          -c|-p|-e|-g|-s) prev="$arg"; continue ;;
+          -c?*) extra_conf="${arg#-c}" ;;
+          -p?*) prefix="${arg#-p}" ;;
+        esac
+        ;;
     esac
-  done
-  if [[ "$IS_ROOT" -eq 1 && "$RUN_MODE" == "nonroot" ]]; then
-    extra_conf=""
     prev=""
-    for arg in "$@"; do
-      if [[ "$prev" == "-c" ]]; then
-        extra_conf="$arg"
-        break
-      fi
-      prev="$arg"
-    done
-    prepare_writable_dirs "$extra_conf"
+  done
+  # reload 的接收方会重新打开 current，即使发送方另行指定了 -c。
+  check_config "$CONF"
+  if [[ -n "$extra_conf" || "$prefix" != "$R" ]]; then
+    extra_conf="${extra_conf:-conf/current/syedge.conf}"
+    [[ "$extra_conf" == /* ]] || extra_conf="$prefix/$extra_conf"
+    check_config "$extra_conf"
+  fi
+  prepare_writable_dirs "$extra_conf"
+  if [[ "$IS_ROOT" -eq 1 && "$RUN_MODE" == nonroot ]]; then
     exec setpriv --reuid=syedge --regid=syedge --init-groups \
       --inh-caps=+net_bind_service --ambient-caps=+net_bind_service -- "$BIN" "$@"
   fi
   exec "$BIN" "$@"
 fi
-
-# nonroot 模式：原地将 /usr/sbin/syedge 软链替换为包装脚本（先 rm 再写，绝不覆盖 $R/sbin/syedge 原生二进制）
-install_cli_wrapper() {
-  if [[ -L "$CLI_LINK" || ! -f "$CLI_LINK" ]]; then
-    rm -f "$CLI_LINK"
-    cat > "$CLI_LINK" <<EOF
-#!/usr/bin/env bash
-exec "$ENTRYPOINT_SELF" --cli "\$@"
-EOF
-    chmod 0755 "$CLI_LINK"
-  fi
-}
-
-# root-master 模式：确保 /usr/sbin/syedge 是指向原生二进制的纯软链
-restore_cli_symlink() {
-  if [[ ! -L "$CLI_LINK" || "$(readlink "$CLI_LINK" 2>/dev/null || true)" != "$BIN" ]]; then
-    rm -f "$CLI_LINK"
-    ln -s "$BIN" "$CLI_LINK"
-  fi
-}
 
 # 同步 /etc/sudoers.d/syedge-agent 中 7 条允许命令的执行身份（root 或 syedge），经 visudo 校验后原子替换
 sync_sudoers() {
@@ -237,46 +246,65 @@ sync_sudoers() {
   mv -f "$tmp" "$SUDOERS_FILE"
 }
 
-LOG_DIR="$R/logs"; CACHE_DIR="$R/cache"; STATE_DIR="$R/agent"; RUN_DIR="$R/run"
-# 每个容器模拟一台独立的服务器：将 machine-id 持久化在 STATE_DIR 中，
-# 挂载 ./agent 卷后重建或升级容器时主机标识与节点证书均保持不变。
-mkdir -p "$RUN_DIR" "$AGENT_RUN_DIR" "$LOG_DIR" "$CACHE_DIR" "$STATE_DIR" "$R/versions" "$R/modules"
-if [[ ! -s "$STATE_DIR/machine-id" ]]; then
-  if [[ -s "$MACHINE_ID_FILE" ]]; then
-    cp "$MACHINE_ID_FILE" "$STATE_DIR/machine-id"
-  elif [[ -r /proc/sys/kernel/random/uuid ]]; then
-    tr -d '-' < /proc/sys/kernel/random/uuid > "$STATE_DIR/machine-id"
-  else
-    printf '00000000000000000000000000000000\n' > "$STATE_DIR/machine-id"
+LOG_DIR="$R/logs"
+mkdir -p "$R/run" "$LOG_DIR" "$R/cache" "$STATE_DIR"
+if [[ "$IS_ROOT" -eq 1 ]]; then
+  mkdir -p "$R/versions" "$R/modules"
+  # 注册命令可能先于后台 agent 写入凭据，先收回构建时为 --user 预留的权限。
+  if ! chown syedge-agent:syedge "$STATE_DIR" || ! chmod 0750 "$STATE_DIR"; then
+    echo "syedge entrypoint: cannot set agent volume permissions. Will retry when enrolled" >&2
   fi
 fi
-cp "$STATE_DIR/machine-id" "$MACHINE_ID_FILE" 2>/dev/null || true
+
+# 注册命令和后台 agent 都直接读取持久卷。不同容器不继承镜像的机器标识。
+init_machine_id() {
+  local file="$STATE_DIR/machine-id" id="" tmp
+  if [[ -s "$file" ]]; then
+    id="$(cat "$file")"
+  fi
+  if [[ ! "$id" =~ ^[0-9a-fA-F]{32}$ || "$id" == 00000000000000000000000000000000 ]]; then
+    if ! id="$(od -An -N16 -tx1 /dev/urandom | tr -d '[:space:]')" || [[ ! "$id" =~ ^[0-9a-f]{32}$ ]]; then
+      echo "syedge entrypoint: no random machine ID available, reporting unknown host" >&2
+      return 0
+    fi
+    tmp="$(mktemp "$file.XXXXXX")"
+    printf '%s\n' "$id" > "$tmp"
+    chmod 0644 "$tmp"
+    mv -f "$tmp" "$file"
+  fi
+  if [[ ! "$file" -ef "$MACHINE_ID_FILE" ]] && ! cp "$file" "$MACHINE_ID_FILE"; then
+    echo "syedge entrypoint: cannot synchronize machine ID to $MACHINE_ID_FILE" >&2
+  fi
+}
+init_machine_id
 
 if [[ ! -e "$R/conf/current" ]]; then
   mkdir -p "$R/conf/releases"
+  if [[ "$IS_ROOT" -eq 1 ]]; then
+    # 仅初始化空卷时为未来的发布准备两级目录，不改已有配置或密钥。
+    if ! chown syedge-agent:syedge "$R/conf" "$R/conf/releases"; then
+      echo "syedge entrypoint: could not prepare conf for managed deployments, continuing standalone" >&2
+    fi
+  fi
   syedge-agent bootstrap -wrapper "$WRAPPER_BIN"
 fi
 
+check_config "$CONF"
 if [[ "$IS_ROOT" -eq 1 ]]; then
-  if [[ "$RUN_MODE" == "root-master" ]]; then
+  install_cli_wrapper
+  if [[ "$RUN_MODE" == root-master ]]; then
     mkdir -p "$ETC_DIR"
-    printf '# 容器 root-master 模式（entrypoint.sh 写入）。设置 SYEDGE_RUN_MODE=nonroot 可切回非 root 主进程模式\n' > "$ROOT_MASTER_MARKER"
+    printf '# SYEDGE_RUN_MODE=root-master\n' > "$ROOT_MASTER_MARKER"
     chown 0:0 "$ROOT_MASTER_MARKER"
     chmod 0644 "$ROOT_MASTER_MARKER"
     sync_sudoers root
-    restore_cli_symlink
-    # master 以 root 运行：代码目录必须归 root:root，防止 worker 篡改二进制或动态模块
-    chown root:root "$R/sbin" "$R/modules" 2>/dev/null || true
-    chown -R root:root "$R/versions" 2>/dev/null || true
+    chown root:root "$R/sbin" "$R/modules"
+    chown -R root:root "$R/versions"
   else
     rm -f "$ROOT_MASTER_MARKER"
     sync_sudoers syedge
-    chown -R syedge-agent:syedge "$R/conf" "$AGENT_RUN_DIR" "$STATE_DIR"
-    chmod 0750 "$STATE_DIR"
-    chown -R syedge:syedge "$RUN_DIR" "$LOG_DIR" "$CACHE_DIR" "$R/versions"
+    chown -R syedge:syedge "$R/versions"
     chown syedge:syedge "$R/sbin" "$R/modules"   # wrapper 热升级时在其中切换软链
-    chgrp -R syedge "$R/conf" && chmod -R g+rX "$R/conf"
-    install_cli_wrapper
   fi
 else
   echo "syedge entrypoint: running as non-root uid=$(id -u), skipping root setup"
@@ -287,9 +315,9 @@ prepare_writable_dirs
 asyedge() {
   if [[ "$IS_ROOT" -eq 1 && "$RUN_MODE" == "nonroot" ]]; then
     setpriv --reuid=syedge --regid=syedge --init-groups \
-      --inh-caps=+net_bind_service --ambient-caps=+net_bind_service -- "$BIN" -p "$R" -e "$LOG_DIR/error.log" -c "$R/conf/current/syedge.conf" "$@"
+      --inh-caps=+net_bind_service --ambient-caps=+net_bind_service -- "$BIN" -p "$R" -e "$LOG_DIR/error.log" -c "$CONF" "$@"
   else
-    "$BIN" -p "$R" -e "$LOG_DIR/error.log" -c "$R/conf/current/syedge.conf" "$@"
+    "$BIN" -p "$R" -e "$LOG_DIR/error.log" -c "$CONF" "$@"
   fi
 }
 
@@ -315,18 +343,16 @@ start_log_rotator() {
 
 reload_syedge() {
   echo "SIGHUP received: preparing writable dirs and testing config..."
-  prepare_writable_dirs
-  if asyedge -t; then
-    asyedge -s reload
+  if check_config "$CONF" && prepare_writable_dirs && asyedge -t && asyedge -s reload; then
     echo "syedge reloaded cleanly"
   else
-    echo "syedge reload aborted: config test failed (live workers untouched)" >&2
+    echo "syedge reload aborted: check or signal failed (live workers untouched)" >&2
   fi
 }
 
 reopen_syedge() {
   echo "SIGUSR1 received: reopening log files..."
-  asyedge -s reopen || true
+  check_config "$CONF" && asyedge -s reopen || true
 }
 
 stop_all() {
@@ -334,7 +360,7 @@ stop_all() {
   if [[ -n "$rotator_pid" ]]; then
     kill "$rotator_pid" 2>/dev/null || true
   fi
-  asyedge -s quit || true
+  check_config "$CONF" && asyedge -s quit || true
   if [[ -n "$agent_pid" ]]; then
     kill "$agent_pid" 2>/dev/null || true
   fi
@@ -357,16 +383,40 @@ if [[ "$stopping" -eq 1 ]]; then
   exit 0
 fi
 
-echo "node enrolled, starting syedge-agent"
-if [[ "$IS_ROOT" -eq 1 ]]; then
-  chown -R syedge-agent:syedge "$R/conf" "$AGENT_RUN_DIR" "$STATE_DIR"
-  chmod 0750 "$STATE_DIR"
-  setpriv --reuid=syedge-agent --regid=syedge --init-groups -- syedge-agent run &
-else
-  syedge-agent run &
-fi
-agent_pid=$!
+# 配置只读时仍允许观察接入。托管发布只需能建版本、切换 current，
+# 不递归更改已有配置和证书的属主。
+prepare_agent() {
+  [[ "$IS_ROOT" -eq 1 ]] || return 0
+  mkdir -p "$AGENT_RUN_DIR" || return 1
+  chown -R syedge-agent:syedge "$AGENT_RUN_DIR" "$STATE_DIR" || return 1
+  chmod 0750 "$STATE_DIR" || return 1
+  local dir
+  for dir in "$R/conf" "$R/conf/releases"; do
+    if [[ -L "$dir" ]] || ! setpriv --reuid=syedge-agent --regid=syedge --init-groups -- test -w "$dir"; then
+      echo "syedge entrypoint: observation only. Managed deployments require syedge-agent write access to $dir" >&2
+      break
+    fi
+  done
+}
 
-while kill -0 "$agent_pid" 2>/dev/null; do
-  wait "$agent_pid" || true
+echo "node enrolled, starting syedge-agent"
+agent_ready=0
+while :; do
+  if [[ "$agent_ready" -eq 1 ]] || prepare_agent; then
+    agent_ready=1
+    if [[ "$IS_ROOT" -eq 1 ]]; then
+      setpriv --reuid=syedge-agent --regid=syedge --init-groups -- syedge-agent run &
+    else
+      syedge-agent run &
+    fi
+    agent_pid=$!
+    # wait 也会因 HUP / USR1 中断，确保不会同时启动两个 agent。
+    while kill -0 "$agent_pid" 2>/dev/null; do
+      wait "$agent_pid" || true
+    done
+    agent_pid=""
+  fi
+  echo "syedge entrypoint: agent unavailable, retrying in 5s. Data plane remains running" >&2
+  sleep 5 &
+  wait $! || true
 done

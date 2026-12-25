@@ -70,6 +70,7 @@ type Config struct {
 	ErrorLog     string          // <前缀>/logs/error.log
 	LockFile     string          // /run/syedge-agent/apply.lock
 	Wrapper      []string        // 例如 ["sudo","-n","/usr/libexec/syedge/syedge-wrapper"]；root 运行时可直接写 wrapper 路径
+	RootMaster   bool            // wrapper 将以 root 身份校验配置
 	KeepRelease  int             // 保留的版本数，默认 20
 	ConfirmWait  time.Duration   // reload 后等待 worker 更换的上限，默认 10s
 	Workers      func(int) []int // 测试可注入 worker PID 查询（默认读取 /proc）
@@ -80,7 +81,10 @@ type Config struct {
 }
 
 // Applier 执行发布。
-type Applier struct{ C Config }
+type Applier struct {
+	C              Config
+	ApprovedLookup func(string) (string, error) // 仅用于核对磁盘上的旧版本，不信任本地清单自报的摘要
+}
 
 var revRe = regexp.MustCompile(`^r[0-9]{6,12}$`)
 
@@ -187,7 +191,7 @@ func (a *Applier) Restore(ctx context.Context, rev string, bundle []byte, digest
 	r.Message += "; 已换回恢复前的目录"
 	// 进程可能已加载过干净副本（例如 reload 成功但探活失败）：再 reload 一次，让进程与磁盘一致
 	if b, err := a.snapshot(); err == nil {
-		if out, err := a.wrapper(ctx, "reload"); err != nil {
+		if out, err := a.reloadPrevious(ctx); err != nil {
 			r.Status, r.Stderr = Degraded, r.Stderr+"\n"+out
 			r.Message += "；重新加载原目录失败"
 		} else if cerr := a.confirm(ctx, b); cerr != nil {
@@ -243,6 +247,12 @@ func (a *Applier) Rollback(ctx context.Context, rev string, checks []PostCheck, 
 	if err == nil {
 		err = verifyDir(dir, m)
 	}
+	if err == nil && m.Revision != rev {
+		err = errors.New("manifest revision mismatch")
+	}
+	if err == nil && a.C.RootMaster {
+		err = checkRootApproval(dir, m, wantDigest)
+	}
 	if err == nil && wantDigest != "" && m.Digest != wantDigest {
 		err = errors.New("manifest digest differs from the approved digest")
 	}
@@ -287,7 +297,7 @@ func (a *Applier) switchTo(ctx context.Context, rev string, isNew bool, checks [
 		a.waitLogQuiet(ctx, 1500*time.Millisecond, 15*time.Second)
 		b2, err := a.snapshot()
 		if err == nil {
-			if out, err := a.wrapper(ctx, "reload"); err == nil {
+			if out, err := a.reloadPrevious(ctx); err == nil {
 				cerr := a.confirm(ctx, b2)
 				if cerr == nil {
 					return Result{Status: RolledBack, Message: reason + "; rolled back to " + filepath.Base(prevTarget), Stderr: stderr}
@@ -463,8 +473,14 @@ func (a *Applier) unpack(rev string, bundle []byte, digest string) error {
 	if info, err := os.Lstat(final); err == nil {
 		// 同一版本重复下发：校验现有目录后复用
 		if info.IsDir() && info.Mode()&os.ModeSymlink == 0 {
-			if m, err := readManifest(final); err == nil && m.Digest == digest {
-				return verifyDir(final, m)
+			if m, err := readManifest(final); err == nil && m.Revision == rev && m.Digest == digest {
+				if err := verifyDir(final, m); err != nil {
+					return err
+				}
+				if a.C.RootMaster {
+					return checkRootDeclaration(final, m)
+				}
+				return nil
 			}
 		}
 		return fmt.Errorf("revision %s already exists with different contents; refusing to replace it", rev)
@@ -553,6 +569,11 @@ func (a *Applier) extractTo(tmp, rev string, bundle []byte, digest string) error
 	}
 	if err := verifyDir(tmp, m); err != nil {
 		return err
+	}
+	if a.C.RootMaster {
+		if err := checkRootDeclaration(tmp, m); err != nil {
+			return err
+		}
 	}
 	// Keep ordinary managed versions compatible with older firewall services
 	// that read their public configuration as a separate user. Native bundles

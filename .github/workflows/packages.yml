@@ -143,14 +143,4 @@ jobs:
           mv "$context/syedge-node-$VERSION-linux-${{ matrix.arch }}/rootfs" "$context/node/rootfs"
           cp demo/node/entrypoint.sh demo/node/systemctl "$context/node/"
           docker build -q --build-arg "SYEDGE_PREFIX=$SYEDGE_PREFIX" -f deploy/docker/node.Dockerfile -t syedge-node-prefix-smoke "$context"
-          container=$(docker run -d syedge-node-prefix-smoke)
-          trap 'docker rm -f "$container" >/dev/null 2>&1 || true' EXIT
-          ready=0
-          for i in $(seq 1 30); do
-            if docker logs "$container" 2>&1 | grep -q 'syedge started:'; then ready=1; break; fi
-            [[ $(docker inspect -f '{{.State.Running}}' "$container") == true ]] || break
-            sleep 1
-          done
-          docker logs "$container"
-          [[ "$ready" == 1 ]] || { echo 'node image entrypoint failed' >&2; exit 1; }
-          docker stop -t 15 "$container" >/dev/null
+          bash scripts/ci/node-image-smoke.sh syedge-node-prefix-smoke "$SYEDGE_PREFIX"

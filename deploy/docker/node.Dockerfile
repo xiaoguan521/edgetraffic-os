@@ -4,7 +4,8 @@
 FROM ubuntu:22.04
 ARG SYEDGE_PREFIX=/opt/syedge
 ENV SYEDGE_PREFIX=${SYEDGE_PREFIX} \
-    SYEDGE_RUN_MODE=root-master \
+    SYEDGE_RUN_MODE=nonroot \
+    SYEDGE_MACHINE_ID_FILE=${SYEDGE_PREFIX}/agent/machine-id \
     TZ=Asia/Shanghai
 RUN DEBIAN_FRONTEND=noninteractive apt-get update && \
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends libpcre2-8-0 libssl3 zlib1g sudo \
@@ -21,9 +22,9 @@ RUN chown root:syedge /usr/libexec/syedge/syedge-wrapper && chmod 0750 /usr/libe
  setcap cap_net_bind_service=ip /usr/libexec/syedge/syedge-wrapper && \
  chmod 0440 /etc/sudoers.d/syedge-agent && \
  (visudo -c || (sed -i '/^Defaults:[^[:space:]]* !requiretty$/d' /etc/sudoers.d/syedge-agent && visudo -c)) && \
- ln -s ${SYEDGE_PREFIX}/sbin/syedge /usr/sbin/syedge \
- && ${SYEDGE_PREFIX}/sbin/syedge -v
+ ${SYEDGE_PREFIX}/sbin/syedge -v
 COPY node/entrypoint.sh /usr/local/bin/entrypoint.sh
 COPY node/systemctl /usr/local/bin/systemctl
+RUN /usr/local/bin/entrypoint.sh --init-image
 EXPOSE 80 443
 ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]

@@ -15,6 +15,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/xiaoguan521/edgetraffic-os/internal/agent/conn"
 	"github.com/xiaoguan521/edgetraffic-os/internal/agent/logrotate"
 	"github.com/xiaoguan521/edgetraffic-os/internal/brand"
 	"github.com/xiaoguan521/edgetraffic-os/internal/layout"
@@ -112,6 +113,13 @@ func rotateLogsMain(args []string, out io.Writer) error {
 	errLog := filepath.Join(o.dir, "error.log")
 	conf := filepath.Join(o.prefix, "conf", "current", brand.ID()+".conf")
 	reopen := func() error {
+		// Even -s reopen parses the current configuration before signalling.
+		if os.Geteuid() == 0 {
+			a := conn.New(conn.Config{StateDir: filepath.Join(o.prefix, "agent")}, log)
+			if err := a.CheckRootConfig(conf); err != nil {
+				return err
+			}
+		}
 		return exec.CommandContext(ctx, bin, "-p", o.prefix, "-e", errLog, "-c", conf, "-s", "reopen").Run()
 	}
 	return runRotateLogs(ctx, log, o, reopen, nil)

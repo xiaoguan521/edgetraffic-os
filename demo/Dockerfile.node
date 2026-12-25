@@ -21,7 +21,8 @@ RUN CGO_ENABLED=0 go build -mod=vendor -trimpath -ldflags "-s -w -X github.com/x
 
 FROM ubuntu:24.04
 ARG UBUNTU_MIRROR=""
-ENV SYEDGE_RUN_MODE=root-master \
+ENV SYEDGE_RUN_MODE=nonroot \
+    SYEDGE_MACHINE_ID_FILE=/opt/syedge/agent/machine-id \
     TZ=Asia/Shanghai
 RUN if [ -n "$UBUNTU_MIRROR" ]; then sed -i "s|^URIs: .*|URIs: ${UBUNTU_MIRROR%/}/|" /etc/apt/sources.list.d/ubuntu.sources; fi \
  && DEBIAN_FRONTEND=noninteractive apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends libpcre2-8-0 libssl3t64 zlib1g sudo \
@@ -31,7 +32,7 @@ RUN if [ -n "$UBUNTU_MIRROR" ]; then sed -i "s|^URIs: .*|URIs: ${UBUNTU_MIRROR%/
 RUN groupadd -r syedge && useradd -r -g syedge -s /usr/sbin/nologin syedge \
  && useradd -r -g syedge -s /usr/sbin/nologin syedge-agent
 COPY --from=syedge /out/ /tmp/syedge/
-RUN tar -C / -xzf /tmp/syedge/syedge-*.tar.gz && rm -rf /tmp/syedge && ln -s /opt/syedge/sbin/syedge /usr/sbin/syedge
+RUN tar -C / -xzf /tmp/syedge/syedge-*.tar.gz && rm -rf /tmp/syedge
 COPY --from=go /out/syedge-agent /usr/bin/syedge-agent
 COPY --from=go /out/syedge-wrapper /usr/libexec/syedge/syedge-wrapper
 COPY dataplane/packaging/sudoers/syedge-agent /etc/sudoers.d/syedge-agent
@@ -42,5 +43,6 @@ RUN chmod 0440 /etc/sudoers.d/syedge-agent && \
     (visudo -c || (sed -i '/^Defaults:[^[:space:]]* !requiretty$/d' /etc/sudoers.d/syedge-agent && visudo -c))
 COPY demo/node/entrypoint.sh /usr/local/bin/entrypoint.sh
 COPY demo/node/systemctl /usr/local/bin/systemctl
+RUN /usr/local/bin/entrypoint.sh --init-image
 EXPOSE 80 443
 ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
