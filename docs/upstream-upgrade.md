@@ -205,3 +205,4 @@ git commit -m "upgrade: nginx $OLD_VERSION -> $NEW_VERSION
 |---|---|---|---|
 | 2026-10-14 | 1.30.6 | 初始锁定版本（修复的 CVE 以上游安全公告为准：https://nginx.org/en/security_advisories.html） | 初始版本 |
 | 2026-11-25 | 1.30.8 | 修复 CVE-2026-132779 | — |
+| 2026-12-25 | 1.30.9 | 修复 6 个 Medium CVE（CVE-2026-137663、CVE-2026-141128、CVE-2026-141132、CVE-2026-141133、CVE-2026-141135、CVE-2026-141138），并同步静态依赖至 OpenSSL 3.5.10、PCRE2 10.50、zlib 1.4 | — |
